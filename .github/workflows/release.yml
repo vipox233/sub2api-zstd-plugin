@@ -1,0 +1,80 @@
+name: Signed release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-release-main
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 -c 'import json,re; v=json.load(open("manifest.source.json"))["version"]; assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",v); print("v"+v)')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+  checks:
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    uses: ./.github/workflows/checks.yml
+  release:
+    needs: [version, checks]
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install packaging dependency
+        run: python3 -m venv "$RUNNER_TEMP/pack-venv" && "$RUNNER_TEMP/pack-venv/bin/pip" install cryptography
+      - name: Sign and package
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$PLUGIN_SIGNING_KEY"
+          umask 077
+          key="$RUNNER_TEMP/signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$PLUGIN_SIGNING_KEY" > "$key"
+          make build
+          "$RUNNER_TEMP/pack-venv/bin/python" tools/package.py --binary dist/bin/linux-amd64/openai-upstream-zstd --private-key "$key" --output-dir dist
+          (cd dist && sha256sum -c *.s2plugin.sha256)
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/*.s2plugin dist/*.s2plugin.sha256 dist/publisher-public-key.txt dist/trusted-publisher.yaml --target "$GITHUB_SHA" --title "$TAG" --generate-notes

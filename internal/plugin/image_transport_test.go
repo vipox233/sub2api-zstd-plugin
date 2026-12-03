@@ -128,7 +128,7 @@ func imageTestSend(t *testing.T, p *Plugin, body []byte) capture {
 
 func imageTestUnpack(t *testing.T, got capture, encoding string) []byte {
 	t.Helper()
-	if got.headers.Get("Content-Encoding") != encoding || got.length != int64(len(got.body)) || got.getBody || len(got.transfer) != 0 {
+	if got.headers.Get("Content-Encoding") != encoding || got.length != int64(len(got.body)) || !got.getBody || len(got.transfer) != 0 {
 		t.Fatalf("invalid wire metadata: encoding=%q, ContentLength=%d, wire=%d, GetBody=%v, TransferEncoding=%v",
 			got.headers.Get("Content-Encoding"), got.length, len(got.body), got.getBody, got.transfer)
 	}

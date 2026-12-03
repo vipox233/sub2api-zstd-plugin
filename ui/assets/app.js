@@ -37,7 +37,7 @@
     'status-details', 'status-json',
     'image_enabled', 'image_max_body_mib', 'image_resize_mode', 'image_tool_resize_mode',
     'image_jpeg_quality', 'image_min_savings_kib', 'image_workers', 'image_timeout_seconds', 'image_png_background',
-    'stat-image-before', 'stat-image-after', 'stat-image-saved', 'stat-image-wire',
+    'stat-image-saved', 'stat-success', 'stat-recovery', 'stat-failures', 'stat-net', 'body-summary', 'outcome-summary',
     'stat-image-hit', 'stat-image-count', 'stat-image-replaced', 'stat-image-time',
     'image-skips', 'recent-empty', 'recent-table', 'recent-rows'
   ];
@@ -235,43 +235,57 @@
         return td;
       }
       var at = new Date(record.at);
-      var finalBytes = numberAt(record, ['final_bytes']);
-      var sent = numberAt(record, ['wire_bytes']);
       cell(Number.isNaN(at.getTime()) ? '—' : at.toLocaleTimeString('zh-CN', { hour12: false }));
-      cell(bytesLabel(numberAt(record, ['original_bytes'])));
-      cell(bytesLabel(numberAt(record, ['after_image_bytes'])));
-      var final = cell(record.attempts > 0 ? bytesLabel(finalBytes) : '—');
-      if (record.attempts > 1) {
-        var retry = document.createElement('small');
-        retry.textContent = '两次合计 ' + bytesLabel(sent);
-        final.appendChild(retry);
+      var result = cell('');
+      var details = document.createElement('details');
+      var summary = document.createElement('summary');
+      var outcomes = { complete: '完成', failed: '故障', canceled: '已取消', closed_early: '提前关闭' };
+      summary.textContent = [record.upstream_status, outcomes[record.outcome], record.error_code,
+        record.recovered ? '连接已恢复' : '', record.fallback_415 ? '415 明文回退' : ''].filter(Boolean).join(' · ') || '明细';
+      details.appendChild(summary);
+      result.appendChild(details);
+      function detail(value) {
+        var line = document.createElement('p');
+        line.textContent = value;
+        details.appendChild(line);
       }
-      var images = cell(record.image_counts_known
-        ? '换 ' + record.replaced + ' · 命中 ' + record.cache_hits + ' · 跳 ' + record.skipped + ' / ' + record.images
-        : '—');
-      var reasons = skipsLabel(record.skips);
-      images.title = reasons;
-      if (!record.image_counts_known && reasons) {
-        images.textContent = reasons;
-      } else if (record.images > 0 && numberAt(record, ['input_image_bytes']) !== null) {
-        var imageBytes = document.createElement('small');
-        imageBytes.textContent = '图片 ' + bytesLabel(numberAt(record, ['input_image_bytes'])) +
-          ' · 跳过 ' + bytesLabel(numberAt(record, ['skipped_image_bytes']));
-        images.appendChild(imageBytes);
-      }
-      cell(['image_milliseconds', 'image_encode_milliseconds', 'zstd_milliseconds'].map(function (key) {
-        return millisecondsLabel(numberAt(record, [key]));
-      }).join(' / '));
+      var transfers = Array.isArray(record.transfers) ? record.transfers : [];
+      var last = transfers[transfers.length - 1] || {};
+      if (record.reason) detail(record.reason);
+      if (record.retry_reason) detail('重试原因 ' + record.retry_reason);
+      detail('换图后 ' + bytesLabel(numberAt(record, ['after_image_bytes'])) +
+        ' · 最终请求体 ' + bytesLabel(numberAt(record, ['planned_body_bytes'])) +
+        ' · 累计本地读体 ' + bytesLabel(numberAt(record, ['wire_bytes'])));
+      var skips = skipsLabel(record.skips);
+      if (record.image_counts_known || skips) detail('替换 ' + (record.replaced || 0) + ' 张 · 缓存命中 ' +
+        (record.cache_hits || 0) + ' 张' + (skips ? ' · ' + skips : ''));
+      detail('准备排队 ' + millisecondsLabel(numberAt(record, ['queue_ms'])) + ' · 换图 ' +
+        millisecondsLabel(numberAt(record, ['image_milliseconds'])) + ' · Zstd ' +
+        millisecondsLabel(numberAt(record, ['zstd_milliseconds'])));
+      var evidence = {before_request: '业务请求尚未发出', unknown: '上游接收状态未知',
+        written_locally: '本地写入完成', response_headers: '已收到响应头'};
+      transfers.forEach(function (t, i) {
+        detail('第 ' + (i + 1) + ' 次 · ' + (t.status || t.error || '—') + ' · ' +
+          (evidence[t.evidence] || '—') + (t.cause ? ' · ' + t.cause : '') + ' · 本地读体 ' + bytesLabel(numberAt(t, ['body_read_bytes'])) +
+          ' · ' + (t.connections ? (t.reused ? '复用连接' : '新连接') : '未取得连接') +
+          (t.body_reopens ? ' · 重开请求体 ' + t.body_reopens + ' 次' : ''));
+        detail('DNS / TCP / 代理握手 / TLS / 获取连接 / 上传 / 等首字节  ' +
+          ['dns_ms','tcp_ms','proxy_connect_ms','tls_ms','acquire_ms','upload_ms','wait_ms'].map(function(k) {
+            return millisecondsLabel(numberAt(t, [k]));
+          }).join(' / '));
+      });
+      if (record.protocol) detail(record.protocol + ' · 首批响应数据 ' + millisecondsLabel(numberAt(record, ['first_body_ms'])) + ' · 响应读取 ' + bytesLabel(numberAt(record, ['response_bytes'])) +
+        ' · 响应流 ' + millisecondsLabel(numberAt(record, ['stream_ms'])));
+      cell(bytesLabel(numberAt(record, ['original_bytes'])) + ' → ' + bytesLabel(numberAt(record, ['wire_bytes'])));
+      cell([millisecondsLabel(numberAt(record, ['prepare_ms'])), millisecondsLabel(numberAt(last, ['upload_ms'])),
+        millisecondsLabel(numberAt(last, ['wait_ms']))].join(' / '));
       elements['recent-rows'].appendChild(row);
     });
   }
 
   function renderImageStats(stats) {
-    elements['stat-image-before'].textContent = bytesLabel(numberAt(stats, ['before_bytes']));
-    elements['stat-image-after'].textContent = bytesLabel(numberAt(stats, ['after_bytes']));
     var saving = numberAt(stats, ['saving_percent']);
     elements['stat-image-saved'].textContent = saving === null ? '—' : saving.toFixed(1) + '%';
-    elements['stat-image-wire'].textContent = bytesLabel(numberAt(stats, ['wire_bytes']));
     var hits = numberAt(stats, ['cache_hits']);
     var misses = numberAt(stats, ['cache_misses']);
     elements['stat-image-hit'].textContent = hits + misses > 0 ? (100 * hits / (hits + misses)).toFixed(1) + '%' : '—';
@@ -284,11 +298,27 @@
     elements['image-skips'].textContent = skipsLabel(stats.skips) || '—';
   }
 
+  function renderTotals(totals, socketWrite) {
+    function count(key) { var n = numberAt(totals, [key]); return n === null ? '—' : n.toLocaleString('zh-CN'); }
+    elements['stat-success'].textContent = count('complete_2xx') + ' / ' + count('finalized');
+    elements['stat-recovery'].textContent = count('recovered') + ' / ' + count('retried');
+    elements['stat-failures'].textContent = count('failed');
+    var original = numberAt(totals, ['original_bytes']), read = numberAt(totals, ['read_bytes']);
+    elements['stat-net'].textContent = original > 0 && read !== null ? (100 * (1 - read / original)).toFixed(1) + '%' : '—';
+    elements['body-summary'].textContent = original === null ? '' : '完整读体且收到响应头的 ' + count('complete_bodies') +
+      ' 笔：原始 ' + bytesLabel(original) + ' → 换图后 ' + bytesLabel(numberAt(totals, ['selected_bytes'])) +
+      ' → 累计本地读体 ' + bytesLabel(read) + '（含重试）。本进程套接字累计写入 ' + bytesLabel(socketWrite == null ? null : socketWrite) + '，含 CONNECT、TLS 和协议头。';
+    elements['outcome-summary'].textContent = numberAt(totals, ['finalized']) === null ? '' :
+      '其他 HTTP 状态 ' + count('http_errors') + ' · 已取消 ' + count('canceled') + ' · 提前关闭 ' + count('closed_early') +
+      '。统计自本进程启动累计。';
+  }
+
   function renderStats(result) {
     if (!result || typeof result !== 'object') throw new Error('宿主没有返回有效测试结果。');
     var snapshot = parseStatus(result.status_json || result.stats || result.status);
     if (!snapshot || (snapshot.stats !== undefined && (!snapshot.stats || typeof snapshot.stats !== 'object' || Array.isArray(snapshot.stats)))) {
       ['stat-compressed', 'stat-before', 'stat-after', 'stat-saved'].forEach(function (id) { elements[id].textContent = '—'; });
+      renderTotals({});
       renderImageStats({});
       renderRecent([]);
       elements['status-json'].textContent = '';
@@ -305,7 +335,8 @@
     elements['stat-after'].textContent = bytesLabel(after);
     var percentage = typeof stats.saving_percent === 'number' && Number.isFinite(stats.saving_percent)
       ? stats.saving_percent : before !== null && after !== null && before > 0 ? 100 * (before - after) / before : null;
-    elements['stat-saved'].textContent = percentage === null ? '—' : percentage.toFixed(1) + '%';
+    elements['stat-saved'].textContent = !before || percentage === null ? '—' : percentage.toFixed(1) + '%';
+    renderTotals(snapshot.transfer_totals || {}, numberAt(stats, ['socket_write_bytes']));
     renderImageStats(snapshot.images || {});
     renderRecent(snapshot.recent_requests);
     elements['status-json'].textContent = JSON.stringify(snapshot, null, 2);

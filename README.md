@@ -1,49 +1,127 @@
-# OpenAI 上游图片优化与 Zstd 压缩
+<div align="center">
 
-[![CI](https://img.shields.io/github/actions/workflow/status/vipox233/sub2api-zstd-plugin/ci.yml?branch=main&label=CI)](https://github.com/vipox233/sub2api-zstd-plugin/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/vipox233/sub2api-zstd-plugin?label=Release)](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest)
-[![License](https://img.shields.io/github/license/vipox233/sub2api-zstd-plugin?label=License)](LICENSE)
+# Sub2API Zstd Plugin
 
-Sub2API 的 OpenAI OAuth HTTP 出站插件。它优化 Codex Responses 中的内联图片，再用 Zstd 压缩请求体。
+**更轻量的请求，更可靠的 Codex HTTP 传输**
 
-## 适用范围与运行条件
+为 [Sub2API](https://github.com/Wei-Shaw/sub2api) 设计的 OpenAI OAuth 出站传输插件。通过图片优化、Zstd 压缩和连接恢复，改善低带宽环境中的多图与长上下文请求体验。
 
-- **宿主兼容**：Sub2API `>= 0.2.19 < 0.3.0`（实现 `openai.oauth.outbound_transport.v1`、插件协议 `v1` 与 UI Bridge `v1`）。
-- **运行平台**：发行包提供 `linux/amd64` 静态二进制，要求 Sub2API 宿主运行在 Linux x86_64 环境（含常规 Linux 容器部署）。
-- **处理范围**：仅作用于 OpenAI `oauth` 账号发往 `https://chatgpt.com/backend-api/codex/responses` 的 `POST` JSON 请求；API Key 账号、WebSocket 连接及其他路径请求原样透传。
-- **签名信任**：首次安装前需在宿主 `config.yaml` 的 `plugins.trusted_publishers` 中登记发行方公钥（`vipox-zstd-20261104`）。
+[![CI](https://github.com/vipox233/sub2api-zstd-plugin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vipox233/sub2api-zstd-plugin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vipox233/sub2api-zstd-plugin?label=Release&color=2563eb)](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest)
+[![Go](https://img.shields.io/github/go-mod/go-version/vipox233/sub2api-zstd-plugin?logo=go&logoColor=white)](go.mod)
+[![Linux amd64](https://img.shields.io/badge/Linux-amd64-475569?logo=linux&logoColor=white)](#适用环境)
+[![License](https://img.shields.io/badge/License-LGPL--3.0%2B-16a34a)](LICENSE)
 
-## 安装与升级
+[下载插件](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest) · [安装与配置](docs/guidebook/install.md) · [性能测试](docs/validation.md) · [问题反馈](https://github.com/vipox233/sub2api-zstd-plugin/issues)
 
-1. 从 [Releases](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest) 下载最新的 `openai-upstream-zstd-<version>-linux-amd64.s2plugin`，在 Sub2API 插件管理上传。首次安装时按[安装说明](docs/guidebook/install.md)合并 `trusted-publisher.yaml` 中的公钥。
-2. 读取已保存配置。新装时图片优化默认关闭。升级保留已保存的图片开关、大小上限和 JPEG 画质等设置。
-3. 若旧配置仍保留 64 MiB 的换图上限，填 `0` 即可对更大的请求换图。开启图片优化后，发送带截图的 HTTP 对话，在面板「最近请求」里核对原始、换图后和最终上传体积。
+</div>
 
-## 图片设置
+## 为什么需要它？
 
-| 设置 | 默认值 |
-|---|---|
-| 普通图 | 1080p，等比缩入 1920 × 1080，竖图对调宽高 |
-| 工具图 | 1440p，可改成 1080p、原尺寸或跟随普通图 |
-| JPEG 画质 | 78，可设置 1–100 |
-| 透明 PNG 底色 | 白色，可改成黑色 |
-| 替换门槛 | JPEG 相对原图至少节省 8 KiB，填 0 时只要求更小 |
+Codex 的截图、工具返回图片与多轮历史会随 HTTP 请求反复上传。当网关出网带宽有限时，几十乃至上百 MB 的 JSON 请求体可能占用大量上传时间。插件在网关内完成请求准备，减少发送给上游的数据量，并提供连接故障恢复与逐请求传输诊断。
 
-长短边比达到 3:1 的图片按短边上限等比缩小。显式 `detail: original` 使用原始像素尺寸并尝试重编码。静态 PNG 支持透明、16 位和 eXIf；带 MPF 或尾部数据的 JPEG 使用主图。动画 PNG、坏图、超限图和收益不足的图片使用原图。
+<p align="center">
+  <img src="docs/assets/bandwidth-benchmark.svg" alt="v1.5.0 合成请求基准：六张 4K 截图 104.01 MB 至 1.65 MB，历史四图 30.92 MB 至 1.14 MB，单张 4K 截图 17.32 MB 至 0.32 MB，长文本 3.67 MB 至 2.16 MB。" width="100%">
+</p>
 
-同一原图在相同配置和插件版本下生成相同的 JPEG。缓存按图片内容和转换参数索引，历史、续轮和工具图共用。升级改变图片表示时，上游可能重新计算已有前缀。
+以上为启用图片优化后的 v1.5.0 合成样本，比较原始 JSON 与最终 HTTP 请求体大小（十进制 MB）。六图样本在 5 Mbps 带宽下，单纯发送请求体约需 **166 秒 → 2.6 秒**，实际延迟还取决于准备耗时、代理、网络及上游处理。[实验条件与完整数据 →](docs/validation.md#v150)
 
-## 上传与统计
+## ✨ 核心功能
 
-默认 Zstd level 5、8 MiB 匹配窗口、512 MiB 换图后请求体上限。换图上限按原始请求体计算。较大的请求默认共享 4 个准备名额，上传前归还。原始和压缩后的请求体各自超过 8 MiB 时使用匿名临时文件，替换内容共享缓存中的字符串。
+| 功能 | 说明 |
+| :--- | :--- |
+| 🖼️ **图片优化** | 对内联 JPEG、静态 PNG 进行等比缩放与 JPEG 重编码，支持普通图和工具图独立配置、长图适配及透明背景处理。 |
+| ⚡ **Zstd 压缩** | 在换图后压缩 JSON 请求体，支持可调等级、窗口和独立体积上限。 |
+| ♻️ **跨轮缓存** | 基于图片内容及转换参数共享缓存，复用历史图与工具图的转换结果，减少重复编码。 |
+| 🔗 **连接恢复** | 1.6.0 支持有明确协议证据的连接恢复、可重读请求体、HTTP 415 明文回退及账号/代理维度的压缩冷却。 |
+| 📊 **传输诊断** | 查看请求体原始、换图后与累计读取字节，观察连接阶段、重试、完整响应及净节省。 |
+| 🧠 **资源控制** | 大请求使用匿名临时文件，独立控制准备并发、图片编码并发与超时，准备结束后释放名额。 |
 
-HTTP 415 用同一份换图后 JSON 明文重试一次，随后暂停 Zstd 2 分钟。面板按传输读取的请求体字节计量，并列出跳过原因、换图耗时及最近 30 条请求。其中两次上传计入对应的一条请求。
+## 工作原理
 
-## 文档与开发
+```mermaid
+flowchart TD
+    A["客户端 / Codex"] --> B["Sub2API 宿主"]
+    B --> C["OAuth HTTP 出站插件"]
+    C --> D{"匹配 Codex Responses JSON?"}
+    D -->|是| E["图片优化 · 内容缓存"]
+    E --> F["Zstd 压缩 · 按配置启用"]
+    F --> G["连接复用 · 传输恢复"]
+    D -->|其他请求| G
+    G --> H["OpenAI 上游 / 可选账号代理"]
+    H -->|"流式响应"| B
+    C -.-> I["传输统计 · 最近请求"]
+```
 
-- 日常部署与参数细节见[安装与配置说明](docs/guidebook/install.md)，性能与回归数据见[基准与验证记录](docs/validation.md)，版本演进见[更新历史](docs/history.md)。
-- 本地构建、运行测试、复用 CI 检查或参与贡献时，请阅读[开发与发布说明](docs/development.md)。反馈问题时可结合面板「最近请求」与跳过原因按 Issue 模板提供版本和复现条件。
+图片优化和压缩可独立配置。其他 HTTP 请求保持原有正文，响应通过 SDK 流式交还宿主。连接恢复、重试条件及统计口径详见[传输架构](docs/transport.md)。
 
-## 许可与声明
+## 适用环境
 
-本仓库新增代码按 [GNU LGPL v3.0](LICENSE)（补充条款关联 [GPL v3.0](LICENSE-GPL-3.0.txt)）发布；第三方依赖及 Go 标准库许可与来源说明见 [NOTICE.md](NOTICE.md) 和 [LICENSE-Go.txt](LICENSE-Go.txt)。本项目为个人维护的第三方传输插件，非 Sub2API 或 OpenAI 官方发行组件。
+| 项目 | 要求 |
+| :--- | :--- |
+| 宿主 | Sub2API `>= 0.2.19 < 0.3.0`（清单声明兼容范围） |
+| 运行平台 | Linux amd64，支持对应架构的容器部署 |
+| 插件能力 | `openai.oauth.outbound_transport.v1`，插件协议和 UI Bridge v1 |
+| 优化目标 | OpenAI OAuth 账号的 Codex Responses HTTPS POST JSON 请求 |
+| 发行方 | `vipox-zstd-20261104`，Ed25519 签名 |
+
+当前优化目标为 `chatgpt.com/backend-api/codex/responses`（含尾部斜杠）。API Key 账号与 WebSocket 使用宿主原有路径。宿主版本兼容状态以实际安装界面为准。
+
+## 🚀 快速开始
+
+1. 打开 [Releases](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest)，下载最新的 `openai-upstream-zstd-<version>-linux-amd64.s2plugin` 和 `trusted-publisher.yaml`。
+2. **首次安装**：将发行方公钥合并到宿主 `config.yaml` 的 `plugins.trusted_publishers`，让宿主加载更新后的配置。
+3. 在 Sub2API 插件管理上传签名包，启用插件，并按宿主设置为相应 OAuth 账号选用该传输能力。
+4. 在插件面板开启图片优化，保存设置；发送一轮带截图的 HTTP 对话，在「最近传输」中查看效果。
+
+升级时沿用相同插件 ID、发行方及已保存的配置。首次部署与版本迁移详见[安装手册](docs/guidebook/install.md)。
+
+### 推荐起步配置
+
+| 设置 | 建议 / 默认值 |
+| :--- | :--- |
+| 图片优化 | 多图场景建议开启（新装默认关闭） |
+| 普通图 / 工具图 | 1080p / 1440p，等比缩放 |
+| JPEG 画质 | 78 |
+| 图片替换门槛 | 8 KiB |
+| Zstd 等级 / 窗口 | 5 / 8 MiB |
+| 换图请求体上限 | 0（不限；按原始 JSON 计算） |
+| 压缩请求体上限 | 512 MiB（按换图后 JSON 计算） |
+| 大请求准备并发 | 4 |
+
+小字截图可适当提高画质或尺寸。需要原始像素坐标时，工具图可选择原尺寸。完整参数与调优建议见[安装与配置](docs/guidebook/install.md)。
+
+## 🛠️ 本地开发
+
+```bash
+git clone https://github.com/vipox233/sub2api-zstd-plugin.git
+cd sub2api-zstd-plugin
+make vet
+go test -race ./...
+make ui-test
+make build
+```
+
+使用 `go.mod` 声明的 Go 工具链和 Node.js 24。Linux amd64 可执行文件生成于 `dist/bin/linux-amd64/`。独立构建签名包时请使用自己的发行方密钥，详见[开发与发布](docs/development.md)。
+
+## 📚 文档
+
+| 文档 | 内容 |
+| :--- | :--- |
+| [安装与配置](docs/guidebook/install.md) | 公钥信任、安装升级、参数配置及日常调优 |
+| [传输架构](docs/transport.md) | 请求生命周期、连接与重试策略、统计口径 |
+| [基准与验证](docs/validation.md) | 带宽基准、故障注入、并发和长时间运行验证 |
+| [开发与发布](docs/development.md) | 构建、测试、签名、自动发布与本地归档 |
+| [版本历史](docs/history.md) | 主要改动与设计演进 |
+
+## 🤝 反馈与致谢
+
+欢迎通过 [Issues](https://github.com/vipox233/sub2api-zstd-plugin/issues) 反馈问题，或提交 Pull Request。反馈时附上插件与宿主版本、关键设置、复现步骤及脱敏后的面板统计。
+
+感谢 [Wei-Shaw / Sub2API](https://github.com/Wei-Shaw/sub2api)、[feeeei / sub2api-plugin-framework](https://github.com/feeeei/sub2api-plugin-framework) 和 [klauspost / compress](https://github.com/klauspost/compress) 等开源项目。
+
+## License
+
+新增插件代码采用 [GNU LGPL v3.0 或更高版本](LICENSE)。依赖许可及技术来源见 [NOTICE.md](NOTICE.md)、[GPL v3.0](LICENSE-GPL-3.0.txt) 和 [Go License](LICENSE-Go.txt)。
+
+本项目是个人维护的第三方插件。

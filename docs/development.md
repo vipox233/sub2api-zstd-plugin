@@ -49,7 +49,11 @@ Each logical request has one record. `final_bytes` reports bytes consumed by the
 
 ## Publish a signed release
 
-Use a Linux amd64 checkout of the commit that passed CI, with a new version in `manifest.source.json`. Run this on the signing machine with GitHub CLI authenticated for the repository and the publisher key available outside the checkout.
+The repository's [Signed release workflow](../.github/workflows/release.yml) checks the version in `manifest.source.json` on pushes to `main` and manual runs. When the version has no Release, it runs the shared checks, builds and packages the Linux amd64 binary, verifies its SHA-256, and publishes the signed package and publisher metadata. The signing job uses the `PLUGIN_SIGNING_KEY` secret in the `release` environment. Maintain the existing publisher identity for upgrades. Existing releases are skipped.
+
+### Manual build and verification
+
+For an independent build or manual release, use a Linux amd64 checkout of the commit that passed CI, with Python's `cryptography` package installed and a publisher key outside the checkout. The final `gh release create` command is only needed for authorized manual publication.
 
 ```sh
 release_version=$(python3 -c 'import json; print(json.load(open("manifest.source.json"))["version"])')
@@ -64,4 +68,5 @@ gh release create "v$release_version" "dist/$release_asset" "dist/$release_asset
 ```
 
 `checkpackage` verifies the signature and starts the plugin with the SDK host emulator. Use a separate OAuth test account or isolated gateway to measure real cached tokens, OCR and time to first token.
-`checkpackage` writes a single-line JSON report to stdout (`--verify-only` checks signatures and compatibility without starting the Linux amd64 binary). Redirect reports to `dist/` when archiving local positive or negative validation runs instead of committing snapshots under `docs/`.
+
+`checkpackage` writes a single-line JSON report to stdout (`--verify-only` checks signature and compatibility without starting the Linux amd64 binary). Archive local validation reports under `dist/`. Historical v1.1.0 results remain summarized in [validation.md](validation.md) and the Git history.

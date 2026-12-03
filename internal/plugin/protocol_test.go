@@ -220,7 +220,7 @@ func TestPluginSubprocessOfficialV1Protocol(t *testing.T) {
 	defer os.RemoveAll(socketDir)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	session, err := hostemu.Launch(ctx, hostemu.LaunchOptions{BinaryPath: binaryPath, SHA256: hex.EncodeToString(hash.Sum(nil)), SocketDir: socketDir, ExpectedID: manifest.ID, ExpectedVersion: manifest.Version, PassHostEnv: false})
+	session, err := hostemu.Launch(ctx, hostemu.LaunchOptions{BinaryPath: binaryPath, SHA256: hex.EncodeToString(hash.Sum(nil)), SocketDir: socketDir, Stderr: os.Stderr, ExpectedID: manifest.ID, ExpectedVersion: manifest.Version, PassHostEnv: false})
 	if err != nil {
 		t.Fatal(err)
 	}
