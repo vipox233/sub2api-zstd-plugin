@@ -22,27 +22,30 @@ import (
 type attemptContextKey struct{}
 
 type attemptReport struct {
-	Connects  int     `json:"connections"`
-	Reused    bool    `json:"reused"`
-	DNS       float64 `json:"dns_ms,omitempty"`
-	TCP       float64 `json:"tcp_ms,omitempty"`
-	TLS       float64 `json:"tls_ms,omitempty"`
-	Acquire   float64 `json:"acquire_ms,omitempty"`
-	Upload    float64 `json:"upload_ms,omitempty"`
-	Wait      float64 `json:"wait_ms,omitempty"`
-	Headers   float64 `json:"roundtrip_ms"`
-	ReadBytes int64   `json:"body_read_bytes"`
-	Reopens   int     `json:"body_reopens,omitempty"`
-	Evidence  string  `json:"evidence"`
-	Error     string  `json:"error,omitempty"`
-	Cause     string  `json:"cause,omitempty"`
-	Phase     string  `json:"phase,omitempty"`
-	Status    int     `json:"status,omitempty"`
+	Connects     int     `json:"connections"`
+	Reused       bool    `json:"reused"`
+	DNS          float64 `json:"dns_ms,omitempty"`
+	TCP          float64 `json:"tcp_ms,omitempty"`
+	TLS          float64 `json:"tls_ms,omitempty"`
+	ProxyConnect float64 `json:"proxy_connect_ms,omitempty"`
+	Acquire      float64 `json:"acquire_ms,omitempty"`
+	Upload       float64 `json:"upload_ms,omitempty"`
+	Wait         float64 `json:"wait_ms,omitempty"`
+	Headers      float64 `json:"roundtrip_ms"`
+	ReadBytes    int64   `json:"body_read_bytes"`
+	Reopens      int     `json:"body_reopens,omitempty"`
+	Evidence     string  `json:"evidence"`
+	Error        string  `json:"error,omitempty"`
+	Cause        string  `json:"cause,omitempty"`
+	Phase        string  `json:"phase,omitempty"`
+	Status       int     `json:"status,omitempty"`
 }
 type transferAttempt struct {
 	mu                                                             sync.Mutex
 	view                                                           attemptReport
 	start, dns, tcp, tlsStart, connected, written, first           time.Time
+	proxyReady                                                     time.Time
+	socks                                                          bool
 	requested, headers, proxy, hasTCP, hasTLS, connectOK, finished bool
 	planned                                                        int64
 	samples                                                        []*uploadSample
@@ -73,9 +76,12 @@ func (a *transferAttempt) stopUpload() {
 		_ = cursor.Close()
 	}
 }
-func (a *transferAttempt) proxyResponse(status int) {
+func (a *transferAttempt) proxyResult(socks, connected bool) {
 	a.mu.Lock()
-	a.connectOK = status == 200
+	if !a.proxyReady.IsZero() {
+		a.view.ProxyConnect = durationMilliseconds(time.Since(a.proxyReady))
+	}
+	a.socks, a.connectOK = socks, connected
 	a.mu.Unlock()
 }
 func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *httptrace.ClientTrace {
@@ -101,6 +107,9 @@ func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *htt
 			if !a.tcp.IsZero() && !a.hasTCP {
 				a.view.TCP = durationMilliseconds(time.Since(a.tcp))
 			}
+			if a.proxy && err == nil && a.proxyReady.IsZero() {
+				a.proxyReady = time.Now()
+			}
 			a.hasTCP = a.hasTCP || err == nil
 			a.mu.Unlock()
 		},
@@ -109,6 +118,9 @@ func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *htt
 			a.mu.Lock()
 			if !a.tlsStart.IsZero() {
 				a.view.TLS += durationMilliseconds(time.Since(a.tlsStart))
+			}
+			if a.proxy && !a.connectOK && err == nil {
+				a.proxyReady = time.Now()
 			}
 			a.hasTLS = a.hasTLS || err == nil
 			a.mu.Unlock()
@@ -132,12 +144,12 @@ func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *htt
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			a.mu.Lock()
 			defer a.mu.Unlock()
+			a.disarm()
 			if info.Err == nil {
 				a.written = time.Now()
 				if !a.connected.IsZero() {
 					a.view.Upload = durationMilliseconds(a.written.Sub(a.connected))
 				}
-				a.disarm()
 			}
 		},
 		GotFirstResponseByte: func() {
@@ -162,7 +174,7 @@ func (a *transferAttempt) armIdle(cancel context.CancelCauseFunc) {
 	timer = time.AfterFunc(uploadIdleTimeout, func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.timer != timer || a.finished {
+		if a.timer != timer {
 			return
 		}
 		var read int64
@@ -170,6 +182,7 @@ func (a *transferAttempt) armIdle(cancel context.CancelCauseFunc) {
 			read += s.bytes.Load()
 		}
 		if last == read {
+			a.view.Error, a.view.Cause, a.view.Phase = "UPLOAD_IDLE", safeReason(errUploadIdle), "upload"
 			cancel(errUploadIdle)
 			return
 		}
@@ -184,12 +197,21 @@ func (a *transferAttempt) disarm() {
 		a.timer = nil
 	}
 }
+func (a *transferAttempt) stopWatch() {
+	a.mu.Lock()
+	a.disarm()
+	a.mu.Unlock()
+}
 func (a *transferAttempt) finish(resp *http.Response) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
 	a.finished = true
-	a.disarm()
+	// A peer can return response headers while the request is still writing.
+	// WroteRequest or closing the response ends that asynchronous upload watch.
+	if resp == nil {
+		a.disarm()
+	}
 	a.view.Headers = durationMilliseconds(now.Sub(a.start))
 	if !a.written.IsZero() {
 		end := a.first
@@ -262,6 +284,8 @@ func (a *transferAttempt) failure(ctx context.Context, err error) deliveryFailur
 		code, phase, reason = "BODY_READ", "upload", safeReason(readErr)
 	case before && errors.As(err, &dns):
 		code, phase = "DNS_FAILURE", "dns"
+	case before && a.socks && a.hasTCP && !a.connectOK:
+		code, phase = "SOCKS_CONNECT", "socks5"
 	case before && (errors.As(err, &status) || (a.proxy && a.hasTCP && !a.connectOK && (a.tlsStart.IsZero() || a.hasTLS))):
 		code, phase = "PROXY_CONNECT", "proxy_connect"
 	case before && !a.tlsStart.IsZero():
@@ -289,6 +313,9 @@ func transientConnect(err error) bool {
 	if errors.As(err, &status) {
 		return status == 408 || status == 502 || status == 503 || status == 504
 	}
+	if _, retry, ok := socksReply(err); ok {
+		return retry
+	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
 		return !dns.IsNotFound && (dns.IsTemporary || dns.IsTimeout)
@@ -297,6 +324,26 @@ func transientConnect(err error) bool {
 	return (errors.As(err, &ne) && ne.Timeout()) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
+}
+
+// x/net returns RFC 1928 reply codes as fixed strings in a net.OpError.
+// Match the complete inner error to avoid interpreting addresses or credentials.
+func socksReply(err error) (string, bool, bool) {
+	var op *net.OpError
+	for errors.As(err, &op) {
+		err = op.Err
+		if op.Op != "socks connect" || err == nil {
+			continue
+		}
+		reason := strings.TrimPrefix(err.Error(), "unknown error ")
+		switch reason {
+		case "general SOCKS server failure", "network unreachable", "host unreachable", "connection refused", "TTL expired":
+			return reason, true, true
+		case "connection not allowed by ruleset", "command not supported", "address type not supported", "no acceptable authentication methods", "username/password authentication failed", "invalid username/password":
+			return reason, false, true
+		}
+	}
+	return "", false, false
 }
 
 // Only recognized causes may cross the SDK boundary. Addresses, paths, URLs,
@@ -308,7 +355,12 @@ func safeReason(err error) string {
 	var ca x509.UnknownAuthorityError
 	var errno syscall.Errno
 	var ne net.Error
+	if reason, _, ok := socksReply(err); ok {
+		return reason
+	}
 	switch {
+	case errors.Is(err, errUploadIdle):
+		return "上传进度停滞"
 	case errors.Is(err, context.Canceled):
 		return "context canceled"
 	case errors.Is(err, context.DeadlineExceeded):

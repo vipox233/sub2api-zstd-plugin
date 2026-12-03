@@ -8,6 +8,8 @@ Go 1.27.3 on Linux, baseline `fa10bbc`. Loopback HTTP/1.1 over TLS, a CONNECT pr
 |---|---:|---:|
 | First CONNECT dropped, prepared compressed POST recovers | 0/20 | 20/20 |
 | First CONNECT dropped, one-shot plaintext POST recovers | 0/20 | 20/20 |
+| SOCKS5 replies host-unreachable, then accepts the next tunnel | 0/20 | 20/20 |
+| SOCKS5h replies connection-refused, then accepts the next tunnel | 0/20 | 20/20 |
 | Stale reused HTTP/1.1 connection, first write returns zero and reset | 0/20 | 20/20 |
 | HTTP/2 REFUSED_STREAM after reading the body, then success | 0/20 | 20/20 |
 | HTTP/2 INTERNAL_ERROR, peer receives exactly one POST | 20/20 | 20/20 |
@@ -17,20 +19,26 @@ Go 1.27.3 on Linux, baseline `fa10bbc`. Loopback HTTP/1.1 over TLS, a CONNECT pr
 
 The upload watchdog, cancel vs header timeout, truncated response, unrecoverable CONNECT authentication failure, and old-pool reclamation have separate tests. A plaintext default-transport test matched 3,876 bytes accepted by socket Write to 3,876 bytes observed at the receiving TCP socket, including 3,314 HTTP payload bytes.
 
+A real HTTP/1.1 transport over a full-duplex pipe returned 200 and an SSE event before the upload completed. With virtual time, a peer that stopped reading triggered `UPLOAD_IDLE` with one dial and released the upload. Four minutes of progressing upload followed by five quiet minutes of response streaming completed. Both cases and the existing watchdog tests passed 30 race-detector runs.
+
+SOCKS5 and SOCKS5h loopback peers verified authenticated proxy negotiation, remote target DNS and end-to-end origin TLS. A temporary host-unreachable or connection-refused reply recovered with two handshakes and one origin POST. A permanent ruleset denial used one handshake and zero origin POSTs. A silent handshake timed out at 60 seconds and an established tunnel stayed usable after 120 seconds of silence. Each case passed 20 race-detector runs.
+
+The pinned Go 1.27.3 HTTP/2 transport retries REFUSED_STREAM and does not retry a peer PROTOCOL_ERROR or INTERNAL_ERROR on an accepted POST. All three reset cases passed 30 race-detector runs. The test counts full request bodies at the peer.
+
 Two concurrent requests shared 625,000 recipient body bytes/s. The TLS origin emitted its first SSE byte after consuming each request. Three interleaved runs of ten request pairs per version, GOMAXPROCS=4. Medians below. The allocation benchmark includes both clients and the fake origin.
 
 | Metric | Baseline | Candidate |
 |---|---:|---:|
 | Original / peer-received body, per POST | 262,156 / 98,368 B | 262,156 / 98,368 B |
-| First SSE byte, per POST (Zstd) | 317.3 ms | 317.8 ms |
-| Allocations / request pair | 476 | 566 |
-| Allocated bytes / request pair | 4,062,591 | 4,070,560 |
-| Process CPU over timed program incl. warmup | 0.153 s | 0.160 s |
-| Peak process RSS | 59,844 KiB | 59,100 KiB |
+| First SSE byte, per POST (Zstd) | 319.0 ms | 321.4 ms |
+| Allocations / request pair | 476 | 568 |
+| Allocated bytes / request pair | 4,061,841 | 4,069,635 |
+| Process CPU over timed program incl. warmup | 0.218 s | 0.242 s |
+| Peak process RSS | 58,740 KiB | 59,180 KiB |
 
 A separate 120.4-second soak completed 9,600/9,600 logical requests across four clients/accounts, with 85 configuration applications, 233 disk-spooled requests, and one 415 fallback. Each logical ID reached the simulated business handler once. Four TLS connections served the run. Open file descriptors were 6 initially, peaked at 25, and returned to 6 after shutdown. Goroutines returned from 33 to 2. Sampled peak Go HeapAlloc was 78.3 MiB.
 
-Reproduce with `go test -race ./internal/plugin` and `GOMAXPROCS=4 go test ./internal/plugin -run '^$' -bench '^BenchmarkShared5MbpsUpload$' -benchtime=10x -count=3`. For the baseline, copy the fault fixtures and benchmark into a separate checkout; omit candidate-only telemetry assertions. No production traffic is required.
+Reproduce with `go test -race ./internal/plugin` and `GOMAXPROCS=4 go test ./internal/plugin -run '^$' -bench '^BenchmarkShared5MbpsUpload$/zstd=true$' -benchtime=10x -count=3`. The four-client soak runs with `SUB2API_SOAK_TEST=1 GOMAXPROCS=4 go test ./internal/plugin -run '^TestSteadyProcessSoak$' -count=1 -timeout=4m -v`. For the baseline, copy the fault fixtures and benchmark into a separate checkout and omit candidate-only telemetry assertions. All upstreams in these fixtures run locally.
 
 ## v1.5.0
 

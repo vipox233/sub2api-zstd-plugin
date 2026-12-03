@@ -269,8 +269,8 @@
           (evidence[t.evidence] || '—') + (t.cause ? ' · ' + t.cause : '') + ' · 本地读体 ' + bytesLabel(numberAt(t, ['body_read_bytes'])) +
           ' · ' + (t.connections ? (t.reused ? '复用连接' : '新连接') : '未取得连接') +
           (t.body_reopens ? ' · 重开请求体 ' + t.body_reopens + ' 次' : ''));
-        detail('DNS / TCP / TLS / 获取连接 / 上传 / 等首字节  ' +
-          ['dns_ms','tcp_ms','tls_ms','acquire_ms','upload_ms','wait_ms'].map(function(k) {
+        detail('DNS / TCP / 代理握手 / TLS / 获取连接 / 上传 / 等首字节  ' +
+          ['dns_ms','tcp_ms','proxy_connect_ms','tls_ms','acquire_ms','upload_ms','wait_ms'].map(function(k) {
             return millisecondsLabel(numberAt(t, [k]));
           }).join(' / '));
       });

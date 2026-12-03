@@ -18,6 +18,7 @@ import (
 
 	"github.com/feeeei/sub2api-plugin-framework/sdk"
 	"github.com/feeeei/sub2api-plugin-framework/sdk/transport"
+	"golang.org/x/net/proxy"
 )
 
 const uploadIdleTimeout = 2 * time.Minute
@@ -36,7 +37,7 @@ func (c *meteredConn) Write(p []byte) (int, error) {
 	c.written.Add(int64(n))
 	return n, err
 }
-func configureTransport(t *http.Transport, socketWrite *atomic.Int64) {
+func configureTransport(t *http.Transport, proxyURL string, socketWrite *atomic.Int64) {
 	dial := t.DialContext
 	t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, err := dial(ctx, network, address)
@@ -45,15 +46,47 @@ func configureTransport(t *http.Transport, socketWrite *atomic.Int64) {
 		}
 		return &meteredConn{Conn: c, written: socketWrite}, nil
 	}
+	if u, _ := transport.ParseProxyURL(proxyURL); u != nil && (u.Scheme == "socks5" || u.Scheme == "socks5h") {
+		configureSOCKS(t, u)
+	}
 	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second, WriteByteTimeout: uploadIdleTimeout}
 	t.OnProxyConnectResponse = func(ctx context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
 		if a, ok := ctx.Value(attemptContextKey{}).(*transferAttempt); ok {
-			a.proxyResponse(resp.StatusCode)
+			a.proxyResult(false, resp.StatusCode == http.StatusOK)
 		}
 		if resp.StatusCode != http.StatusOK {
 			return proxyStatus(resp.StatusCode)
 		}
 		return nil
+	}
+}
+
+// x/net uses the same SOCKS protocol as net/http and accepts a context for the
+// whole setup, including the proxy's remote dial. Only setup has this deadline.
+type socketDial func(context.Context, string, string) (net.Conn, error)
+
+func (d socketDial) Dial(network, address string) (net.Conn, error) {
+	return d(context.Background(), network, address)
+}
+func (d socketDial) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d(ctx, network, address)
+}
+
+func configureSOCKS(t *http.Transport, u *url.URL) {
+	d, err := proxy.FromURL(u, socketDial(t.DialContext))
+	socks, ok := d.(proxy.ContextDialer)
+	if err != nil || !ok {
+		return // Keep the SDK's SOCKS transport if the provider changes.
+	}
+	t.Proxy = nil // The dialer below establishes the tunnel.
+	t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		conn, err := socks.DialContext(dialCtx, network, address)
+		if a, ok := ctx.Value(attemptContextKey{}).(*transferAttempt); ok {
+			a.proxyResult(true, err == nil)
+		}
+		return conn, err
 	}
 }
 
@@ -111,12 +144,20 @@ type retainedInput struct {
 func (s *retainedInput) open() (io.ReadCloser, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.used {
+	if s.used || s.source == nil {
 		return nil, errors.New("request source already consumed")
 	}
 	return &inputCursor{s: s}, nil
 }
-func (s *retainedInput) close() { s.once.Do(func() { _ = s.source.Close() }) }
+func (s *retainedInput) close() {
+	s.once.Do(func() {
+		s.mu.Lock()
+		source := s.source
+		s.source = nil
+		s.mu.Unlock()
+		_ = source.Close()
+	})
+}
 
 type inputCursor struct {
 	s               *retainedInput
@@ -125,14 +166,15 @@ type inputCursor struct {
 
 func (c *inputCursor) Read(p []byte) (int, error) {
 	c.s.mu.Lock()
-	if c.closed {
+	if c.closed || c.s.source == nil {
 		c.s.mu.Unlock()
 		return 0, io.ErrClosedPipe
 	}
 	c.touched = true
 	c.s.used = true
+	source := c.s.source
 	c.s.mu.Unlock()
-	return c.s.source.Read(p)
+	return source.Read(p)
 }
 func (c *inputCursor) Close() error {
 	c.s.mu.Lock()
@@ -259,7 +301,7 @@ func (d *delivery) sendOnce(req *http.Request, body io.ReadCloser, a *transferAt
 		if resp.Body == nil {
 			resp.Body = http.NoBody
 		}
-		resp.Body = &cancelBody{ReadCloser: resp.Body, cancel: cancel}
+		resp.Body = &cancelBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, attempt: a}
 		return resp, nil
 	}
 	if err == nil {
@@ -272,13 +314,32 @@ func (d *delivery) sendOnce(req *http.Request, body io.ReadCloser, a *transferAt
 		_ = resp.Body.Close()
 	}
 	failure := a.failure(ctx, err)
+	a.stopWatch()
 	cancel(nil)
 	return nil, &failure
 }
 
 type cancelBody struct {
 	io.ReadCloser
-	cancel context.CancelCauseFunc
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	attempt *transferAttempt
 }
 
-func (c *cancelBody) Close() error { err := c.ReadCloser.Close(); c.cancel(nil); return err }
+func (c *cancelBody) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if err != nil && errors.Is(context.Cause(c.ctx), errUploadIdle) {
+		return n, errUploadIdle
+	}
+	return n, err
+}
+
+func (c *cancelBody) Close() error {
+	c.attempt.stopWatch()
+	c.cancel(nil)
+	err := c.ReadCloser.Close()
+	if errors.Is(context.Cause(c.ctx), errUploadIdle) {
+		return errUploadIdle
+	}
+	return err
+}

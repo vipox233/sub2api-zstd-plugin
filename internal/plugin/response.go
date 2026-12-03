@@ -7,7 +7,6 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
-	"github.com/feeeei/sub2api-plugin-framework/sdk/transport"
 	"io"
 	"net/http"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/feeeei/sub2api-plugin-framework/sdk/transport"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -129,6 +129,9 @@ func (b *observedResponse) finish(outcome string, err error) {
 			b.record.Phase = "response_stream"
 			b.record.Reason = safeReason(err)
 			b.record.ErrorCode = "STREAM_READ"
+			if errors.Is(err, errUploadIdle) {
+				b.record.ErrorCode, b.record.Phase = "UPLOAD_IDLE", "upload"
+			}
 		}
 		if outcome == "canceled" {
 			b.record.ErrorCode = "CANCELED"
@@ -146,6 +149,10 @@ func (b *observedResponse) Read(p []byte) (int, error) {
 	if err == io.EOF {
 		b.finish("complete", nil)
 	} else if err != nil {
+		if errors.Is(err, errUploadIdle) {
+			b.finish("failed", err)
+			return n, transport.Sent("UPLOAD_IDLE", "upload · "+safeReason(err))
+		}
 		if b.ctx.Err() != nil {
 			b.finish("canceled", b.ctx.Err())
 			return n, b.ctx.Err()
@@ -157,7 +164,9 @@ func (b *observedResponse) Read(p []byte) (int, error) {
 }
 func (b *observedResponse) Close() error {
 	err := b.ReadCloser.Close()
-	if b.ctx.Err() != nil {
+	if errors.Is(err, errUploadIdle) {
+		b.finish("failed", err)
+	} else if b.ctx.Err() != nil {
 		b.finish("canceled", b.ctx.Err())
 	} else {
 		b.finish("closed_early", err)

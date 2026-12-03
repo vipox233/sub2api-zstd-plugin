@@ -68,7 +68,7 @@ func newState(c Config, socketWrite *atomic.Int64) *runtimeState {
 		DialTimeout: 10 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
 		ResponseHeaderTimeout: time.Duration(c.ResponseHeaderTimeoutSeconds) * time.Second,
 		IdleConnTimeout:       90 * time.Second,
-		Configure:             func(_ string, t *http.Transport) { configureTransport(t, socketWrite) },
+		Configure:             func(raw string, t *http.Transport) { configureTransport(t, raw, socketWrite) },
 	})}}
 }
 

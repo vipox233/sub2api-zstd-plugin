@@ -181,6 +181,23 @@ test('app loads saved configuration and read-only status automatically; negative
   assert.equal(h.intervals.size, 0);
 });
 
+test('overview uses complete paired samples, including all retry body reads', async () => {
+  let totals = {finalized:12, complete_2xx:8, failed:1, http_errors:1, canceled:1, closed_early:1,
+    retried:3, recovered:2, complete_bodies:9, original_bytes:4*MiB, selected_bytes:3*MiB, read_bytes:MiB};
+  const h = harness({autoReply:true,handlers:{'plugin.status':()=>({result:{status_json:{
+    ...snapshot, transfer_totals:totals, stats:{...snapshot.stats, socket_write_bytes:6*MiB}}}})}});
+  h.runApp(); await settle();
+  assert.equal(h.elements.get('stat-success').textContent, '8 / 12');
+  assert.equal(h.elements.get('stat-recovery').textContent, '2 / 3');
+  assert.equal(h.elements.get('stat-failures').textContent, '1');
+  assert.equal(h.elements.get('stat-net').textContent, '75.0%');
+  assert.match(h.elements.get('body-summary').textContent, /套接字累计写入 6.00 MiB/);
+  totals = {finalized:0, original_bytes:0, read_bytes:0};
+  h.elements.get('refresh').fire('click'); await settle();
+  assert.equal(h.elements.get('stat-net').textContent, '—');
+  h.disposeApp();
+});
+
 test('image cards show per-request average and image savings, then clear when no samples are present', async () => {
   let images = {
     requests: 2, replaced: 3, processing_milliseconds: 25,

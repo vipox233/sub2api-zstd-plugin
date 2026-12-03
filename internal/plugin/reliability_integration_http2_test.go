@@ -15,10 +15,10 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// REFUSED_STREAM explicitly declines processing; INTERNAL_ERROR may follow
-// acceptance. Exercise the bundled Go HTTP/2 client with real wire frames.
+// REFUSED_STREAM explicitly declines processing. INTERNAL_ERROR and
+// PROTOCOL_ERROR can follow acceptance and must retain one upstream receipt.
 func TestHTTP2ResetSemanticsForPreparedPOST(t *testing.T) {
-	for _, code := range []http2.ErrCode{http2.ErrCodeRefusedStream, http2.ErrCodeInternal} {
+	for _, code := range []http2.ErrCode{http2.ErrCodeRefusedStream, http2.ErrCodeInternal, http2.ErrCodeProtocol} {
 		t.Run(code.String(), func(t *testing.T) {
 			body := requestFixture(40)
 			var uploads atomic.Int32
