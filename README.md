@@ -4,9 +4,9 @@ Sub2API 的 OpenAI OAuth HTTP 出站插件。它优化 Codex Responses 中的内
 
 ## 安装与升级
 
-1. 在 Sub2API 插件管理上传签名的 `openai-upstream-zstd-1.5.0-linux-amd64.s2plugin`。首次安装时按[安装说明](docs/guidebook/install.md)登记公钥。
+1. 在 Sub2API 插件管理上传已发布的 Linux amd64 签名包。首次安装时按[安装说明](docs/guidebook/install.md)登记公钥。
 2. 读取已保存配置。新装时图片优化默认关闭。升级保留已保存的图片开关、大小上限和 JPEG 画质等设置。
-3. 若配置里仍是 64 MiB 的换图上限，填 0 即可对更大的请求换图。开启图片优化后，发送带截图的 HTTP 对话，在面板「最近请求」里核对原始、换图后和最终上传体积。
+3. 若配置里仍是 64 MiB 的换图上限，填 0 即可对更大的请求换图。开启图片优化后，发送带截图的 HTTP 对话，在「最近传输」中展开详情，核对原始、换图后与累计本地读体字节。
 
 ## 图片设置
 
@@ -26,6 +26,6 @@ Sub2API 的 OpenAI OAuth HTTP 出站插件。它优化 Codex Responses 中的内
 
 默认 Zstd level 5、8 MiB 匹配窗口、512 MiB 换图后请求体上限。换图上限按原始请求体计算。较大的请求默认共享 4 个准备名额，上传前归还。原始和压缩后的请求体各自超过 8 MiB 时使用匿名临时文件，替换内容共享缓存中的字符串。
 
-HTTP 415 用同一份换图后 JSON 明文重试一次，随后暂停 Zstd 2 分钟。面板按传输读取的请求体字节计量，并列出跳过原因、换图耗时及最近 30 条请求。其中两次上传计入对应的一条请求。
+遇到有证据的建连故障时，同账号自动恢复一次。Go 可从已有压缩结果重建请求体。HTTP 415 可回退一次，明文成功后仅该账号与代理组合进入两分钟冷却。面板首页展示完整 2xx、网络恢复、传输故障与净节省，可展开每次尝试查看阶段与字节数。
 
-参见[配置说明](docs/guidebook/install.md)、[构建与验证](docs/development.md)和[基准结果](docs/validation.md)。
+参见[传输设计与指标口径](docs/transport.md)、[配置说明](docs/guidebook/install.md)、[构建与验证](docs/development.md)和[基准结果](docs/validation.md)。

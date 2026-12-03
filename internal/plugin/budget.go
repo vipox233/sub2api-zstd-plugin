@@ -16,6 +16,12 @@ type bodyLease struct {
 }
 
 func newBodyLease(release func()) *bodyLease { return &bodyLease{refs: 1, release: release} }
+func (l *bodyLease) hold() func() {
+	l.mu.Lock()
+	l.refs++
+	l.mu.Unlock()
+	return l.done
+}
 func (l *bodyLease) done() {
 	l.mu.Lock()
 	l.refs--
@@ -25,24 +31,18 @@ func (l *bodyLease) done() {
 		l.release()
 	}
 }
-func (l *bodyLease) track(body io.ReadCloser, sample *uploadSample, finish func()) io.ReadCloser {
+func (l *bodyLease) track(body io.ReadCloser, sample *uploadSample) io.ReadCloser {
 	if body == nil || body == http.NoBody {
 		return body
 	}
-	l.mu.Lock()
-	l.refs++
-	l.mu.Unlock()
-	return &budgetBody{inner: body, sample: sample, done: func() {
-		if finish != nil {
-			finish()
-		}
-		l.done()
-	}}
+	return &budgetBody{inner: body, sample: sample, done: l.hold()}
 }
 
+type bodyReadFailure struct{ err error }
 type uploadSample struct {
-	bytes atomic.Int64
-	eof   atomic.Bool
+	failure atomic.Pointer[bodyReadFailure]
+	bytes   atomic.Int64
+	eof     atomic.Bool
 }
 
 type budgetBody struct {
@@ -68,6 +68,9 @@ func (b *budgetBody) Read(p []byte) (int, error) {
 	b.mu.Unlock()
 	n, err := reader.Read(p)
 	b.sample.bytes.Add(int64(n))
+	if err != nil && err != io.EOF {
+		b.sample.failure.Store(&bodyReadFailure{err})
+	}
 	if err == io.EOF {
 		b.sample.eof.Store(true)
 	}

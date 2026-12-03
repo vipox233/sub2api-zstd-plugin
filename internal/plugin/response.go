@@ -5,10 +5,15 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"context"
 	"errors"
+	"github.com/feeeei/sub2api-plugin-framework/sdk/transport"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -95,4 +100,67 @@ func decodeResponse(resp *http.Response) error {
 	resp.ContentLength = -1
 	resp.Uncompressed = true
 	return nil
+}
+
+// The SDK reads until EOF and then closes. An early Close has a separate
+// outcome so that a partial 200 response cannot inflate successful transfers.
+type observedResponse struct {
+	io.ReadCloser
+	ctx          context.Context
+	record       *requestRecord
+	start        time.Time
+	bytes        atomic.Int64
+	firstNanos   atomic.Int64
+	requestStart time.Time
+	once         sync.Once
+	done         func()
+}
+
+func observeResponse(ctx context.Context, body io.ReadCloser, r *requestRecord, requestStart time.Time, done func()) *observedResponse {
+	return &observedResponse{ReadCloser: body, ctx: ctx, record: r, start: time.Now(), requestStart: requestStart, done: done}
+}
+func (b *observedResponse) finish(outcome string, err error) {
+	b.once.Do(func() {
+		b.record.ResponseBytes = b.bytes.Load()
+		b.record.FirstBodyMilliseconds = durationMilliseconds(time.Duration(b.firstNanos.Load()))
+		b.record.StreamMilliseconds = durationMilliseconds(time.Since(b.start))
+		b.record.Outcome = outcome
+		if err != nil {
+			b.record.Phase = "response_stream"
+			b.record.Reason = safeReason(err)
+			b.record.ErrorCode = "STREAM_READ"
+		}
+		if outcome == "canceled" {
+			b.record.ErrorCode = "CANCELED"
+			b.record.Phase = "response_stream"
+		}
+		b.done()
+	})
+}
+func (b *observedResponse) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 && b.firstNanos.Load() == 0 {
+		b.firstNanos.CompareAndSwap(0, max(1, time.Since(b.requestStart).Nanoseconds()))
+	}
+	b.bytes.Add(int64(n))
+	if err == io.EOF {
+		b.finish("complete", nil)
+	} else if err != nil {
+		if b.ctx.Err() != nil {
+			b.finish("canceled", b.ctx.Err())
+			return n, b.ctx.Err()
+		}
+		b.finish("failed", err)
+		return n, &transport.Error{Code: "STREAM_READ", Message: "response_stream · " + safeReason(err), RequestSent: true, Err: err}
+	}
+	return n, err
+}
+func (b *observedResponse) Close() error {
+	err := b.ReadCloser.Close()
+	if b.ctx.Err() != nil {
+		b.finish("canceled", b.ctx.Err())
+	} else {
+		b.finish("closed_early", err)
+	}
+	return err
 }

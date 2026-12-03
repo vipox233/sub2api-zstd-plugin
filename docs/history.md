@@ -1,5 +1,11 @@
 # History
 
+## 1.6.0 candidate — 2026-12-03
+
+- Restore replayable body cursors, one-shot preflight recovery and route-local 415 negotiation. Preserve connection pools for encoding-only configuration changes.
+- Record transport phases, complete stream outcomes and process socket writes. Aggregate savings over complete samples with matching denominators.
+- Verify CONNECT, HTTP/1 stale reuse, HTTP/2 resets, late responses, cancellation and concurrent low-bandwidth uploads. See [transport architecture](transport.md) and [measurements](validation.md).
+
 ## 1.5.0 - 2026-11-26
 
 - Retire conversation slots, prefix hashing, persistent image decisions and full-body image rollback. Use a shared bounded content-addressed cache. Remove the per-request two-image and 16 MiB edit budgets.

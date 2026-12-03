@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,8 +18,12 @@ import (
 )
 
 type runtimeState struct {
-	config  Config
-	pool    *transport.Pool
+	config Config
+	pool   *connectionPool
+}
+
+type connectionPool struct {
+	*transport.Pool
 	users   int
 	retired bool
 }
@@ -28,25 +31,25 @@ type runtimeState struct {
 type counters struct {
 	total, compressed, original, wire, fallbacks                     atomic.Int64
 	small, large, busy, encoding, target, disabled, cooldown, noGain atomic.Int64
-	errors, compressionMicros                                        atomic.Int64
+	socketWrite, errors, compressionMicros                           atomic.Int64
 	waited, waitMicros, diskRequests                                 atomic.Int64
 }
 
 // Plugin implements the official v1 OAuth outbound transport contract.
 type Plugin struct {
-	info          sdk.Info
-	mu            sync.Mutex
-	state         *runtimeState
-	closed        bool
-	started       time.Time
-	inFlight      atomic.Int64
-	notify        chan struct{}
-	waiting       atomic.Int64
-	cooldownUntil atomic.Int64
-	stats         counters
-	images        *imageOptimizer
-	encoders      []*zstd.Encoder
-	recent        requestHistory
+	info      sdk.Info
+	mu        sync.Mutex
+	state     *runtimeState
+	closed    bool
+	started   time.Time
+	inFlight  atomic.Int64
+	notify    chan struct{}
+	waiting   atomic.Int64
+	cooldowns routeCooldowns
+	stats     counters
+	images    *imageOptimizer
+	encoders  []*zstd.Encoder
+	recent    requestHistory
 	// Tests substitute the wire transport, without weakening production routing.
 	roundTripOverride func(*http.Request, string) (*http.Response, error)
 }
@@ -54,18 +57,27 @@ type Plugin struct {
 // New constructs a healthy plugin with immediately usable defaults.
 func New(info sdk.Info) *Plugin {
 	p := &Plugin{info: info, started: time.Now(), notify: make(chan struct{})}
-	p.state = newState(DefaultConfig())
+	p.state = newState(DefaultConfig(), &p.stats.socketWrite)
 	p.images = newImageOptimizer()
 	return p
 }
 
-func newState(c Config) *runtimeState {
-	return &runtimeState{config: c, pool: transport.NewPool(transport.PoolOptions{
+func newState(c Config, socketWrite *atomic.Int64) *runtimeState {
+	return &runtimeState{config: c, pool: &connectionPool{Pool: transport.NewPool(transport.PoolOptions{
 		MaxTransports: 16, MaxIdleConnsPerHost: 8,
-		DialTimeout: 30 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
+		DialTimeout: 10 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
 		ResponseHeaderTimeout: time.Duration(c.ResponseHeaderTimeoutSeconds) * time.Second,
 		IdleConnTimeout:       90 * time.Second,
-	})}
+		Configure:             func(_ string, t *http.Transport) { configureTransport(t, socketWrite) },
+	})}}
+}
+
+// Called with the plugin mutex held. A new pool never interrupts active streams.
+func (pool *connectionPool) retire() {
+	pool.retired = true
+	if pool.users == 0 {
+		pool.Close()
+	}
 }
 
 // Info identifies this executable to the host.
@@ -95,17 +107,19 @@ func (p *Plugin) ApplyConfig(_ context.Context, raw []byte) error {
 		return nil
 	}
 	old := p.state
-	p.state = newState(c)
+	if c.ResponseHeaderTimeoutSeconds == old.config.ResponseHeaderTimeoutSeconds {
+		p.state = &runtimeState{config: c, pool: old.pool}
+	} else {
+		p.state = newState(c, &p.stats.socketWrite)
+		old.pool.retire()
+	}
 	p.images.setWorkerLimit(c.imageWorkerCount())
 	if !sameZstdSettings(c, old.config) {
 		p.encoders = nil
 	}
 	close(p.notify)
 	p.notify = make(chan struct{})
-	old.retired = true
-	if old.users == 0 {
-		old.pool.Close()
-	}
+
 	return nil
 }
 
@@ -116,14 +130,14 @@ func (p *Plugin) acquireState() (*runtimeState, func(), error) {
 		return nil, nil, transport.NotSent("STOPPED", "插件已经停止")
 	}
 	s := p.state
-	s.users++
+	s.pool.users++
 	p.mu.Unlock()
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
 			p.mu.Lock()
-			s.users--
-			if s.retired && s.users == 0 {
+			s.pool.users--
+			if s.pool.retired && s.pool.users == 0 {
 				s.pool.Close()
 			}
 			p.mu.Unlock()
@@ -141,10 +155,7 @@ func (p *Plugin) Close() {
 	}
 	p.closed = true
 	close(p.notify)
-	p.state.retired = true
-	if p.state.users == 0 {
-		p.state.pool.Close()
-	}
+	p.state.pool.retire()
 	p.encoders = nil
 }
 
@@ -247,18 +258,50 @@ func compressionTarget(req *http.Request, meta *sdk.RequestMeta) bool {
 }
 
 // RoundTrip compresses only the final official OAuth Responses JSON request.
-func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Response, error) {
+func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (response *http.Response, resultErr error) {
 	p.stats.total.Add(1)
+	start := time.Now()
+	record := requestRecord{OriginalBytes: -1, AfterImageBytes: -1, PlannedBytes: -1}
+	finished := newBodyLease(func() {
+		record.At = time.Now().UTC()
+		record.TotalMilliseconds = durationMilliseconds(time.Since(start))
+		p.recordRequest(record)
+	})
+	defer finished.done()
+	defer func() {
+		if resultErr != nil {
+			record.ErrorCode = transport.Code(resultErr)
+			record.Reason = resultErr.Error()
+			record.Outcome = "failed"
+			if record.ErrorCode == "CANCELED" {
+				record.Outcome = "canceled"
+			}
+		}
+	}()
 	if req == nil || req.URL == nil {
+		if req != nil && req.Body != nil {
+			_ = req.Body.Close()
+		}
+		record.Phase = "prepare"
 		return nil, transport.NotSent("INVALID_REQUEST", "请求或目标地址缺失")
 	}
+	r := req.Clone(req.Context())
+	if r.Header == nil {
+		r.Header = make(http.Header)
+	}
+	handedToTransport := false
+	defer func() {
+		if !handedToTransport && r.Body != nil {
+			_ = r.Body.Close()
+		}
+	}()
 	s, release, err := p.acquireState()
 	if err != nil {
+		record.Phase = "prepare"
 		return nil, err
 	}
-	released := false
 	defer func() {
-		if !released {
+		if response == nil {
 			release()
 		}
 	}()
@@ -269,48 +312,31 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 	}
 	var send func(*http.Request) (*http.Response, error)
 	if p.roundTripOverride != nil {
-		send = func(r *http.Request) (*http.Response, error) { return p.roundTripOverride(r, proxy) }
+		send = func(req *http.Request) (*http.Response, error) { return p.roundTripOverride(req, proxy) }
 	} else {
 		rt, getErr := s.pool.Get(proxy)
 		if getErr != nil {
-			return nil, getErr
+			record.Phase = "proxy"
+			return nil, transport.NotSent(transport.CodeProxyInvalid, "代理地址或协议无效")
 		}
 		send = rt.RoundTrip
 	}
-	// Clone owns headers; no mutation of the host's request metadata.
-	r := req.Clone(req.Context())
-	if r.Header == nil {
-		r.Header = make(http.Header)
-	}
-	r.GetBody = nil
-	// The host's plugin path does not run its native response decompressor.
 	r.Header.Set("Accept-Encoding", "identity")
+	record.OriginalBytes, record.AfterImageBytes = r.ContentLength, r.ContentLength
 	var prepared *preparedBody
-	record := requestRecord{OriginalBytes: r.ContentLength, AfterImageBytes: r.ContentLength}
-	var uploads [2]uploadSample
+	var input *retainedInput
+	var attempts []*transferAttempt
+	uploadsFinished := finished.hold()
 	lease := newBodyLease(func() {
 		prepared.close()
-		record.At = time.Now().UTC()
-		if record.Attempts > 0 {
-			first := uploads[0].bytes.Load()
-			record.FinalBytes = uploads[record.Attempts-1].bytes.Load()
-			record.WireBytes = first
-			if record.Attempts == 2 {
-				record.WireBytes += record.FinalBytes
-			}
-			if record.OriginalBytes < 0 && uploads[0].eof.Load() {
-				record.OriginalBytes, record.AfterImageBytes = first, first
-			}
+		if input != nil {
+			input.close()
 		}
-		p.recordRequest(record)
+		record.finishUploads(attempts)
+		uploadsFinished()
 	})
 	defer lease.done()
-	handedToTransport := false
-	defer func() {
-		if !handedToTransport && r.Body != nil {
-			_ = r.Body.Close()
-		}
-	}()
+	route := compressionRoute(meta, proxy)
 	target := compressionTarget(r, meta)
 	encoded := strings.TrimSpace(strings.Join(r.Header.Values("Content-Encoding"), ",")) != ""
 	hasBody := r.Body != nil && r.Body != http.NoBody
@@ -332,7 +358,7 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 		p.stats.target.Add(1)
 	case encoded:
 		p.stats.encoding.Add(1)
-	case p.cooldownUntil.Load() > time.Now().Unix():
+	case p.cooldowns.active(route):
 		p.stats.cooldown.Add(1)
 	case !hasBody || (r.ContentLength > 0 && r.ContentLength < c.MinBodyBytes):
 		p.stats.small.Add(1)
@@ -342,29 +368,33 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 		zstdEligible = true
 	}
 
-	var uploadDone func()
 	if imageEligible || zstdEligible {
 		// Bounded small bodies may prepare inline. Large or unknown-length
 		// bodies share the global read/encode queue, even across config reloads.
 		unreserve := func() {}
 		if r.ContentLength <= 0 || r.ContentLength > max(64<<10, c.MinBodyBytes) {
+			queuedAt := time.Now()
 			unreserve, err = p.reserve(r.Context())
+			record.QueueMilliseconds = durationMilliseconds(time.Since(queuedAt))
 			if err != nil {
-				return nil, transport.NotSent("CANCELED", "Compression queue canceled or plugin stopped; no upload sent")
+				record.Phase = "queue"
+				return nil, localFailure(r.Context(), err, "PREPARE_QUEUE")
 			}
 		}
-		if zstdEligible && p.cooldownUntil.Load() > time.Now().Unix() {
+		if zstdEligible && p.cooldowns.active(route) {
 			p.stats.cooldown.Add(1)
 			zstdEligible = false
 		}
 		if imageEligible || zstdEligible {
 			src := r.Body
+			prepareAt := time.Now()
 			prepared, err = p.prepareBody(r.Context(), src, record.OriginalBytes, c, zstdEligible, imageEligible)
+			record.PrepareMilliseconds = durationMilliseconds(time.Since(prepareAt))
 			unreserve()
 			if err != nil {
 				r.Body = nil // Preparation has closed the input.
-				p.stats.errors.Add(1)
-				return nil, transport.NotSent("COMPRESSION_PREPARE", "Request preparation failed (body read, length, cancellation, or temporary storage); no raw upload was sent")
+				record.Phase = "prepare"
+				return nil, localFailure(r.Context(), err, "COMPRESSION_PREPARE")
 			}
 			record.ZstdMilliseconds = durationMilliseconds(prepared.zstdTime)
 			p.stats.compressionMicros.Add(prepared.zstdTime.Microseconds())
@@ -377,12 +407,12 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 					record.skip("request_limit", 1, 0)
 				}
 			}
-			uploadDone = prepared.close
 			if prepared.overLimit {
 				if zstdEligible {
 					p.stats.large.Add(1)
 				}
 				r.Body = &combinedBody{Reader: io.MultiReader(prepared.raw.reader(), src), closer: src}
+				r.GetBody = nil
 				r.ContentLength = -1
 				r.Header.Del("Content-Length")
 				r.Header.Del("Transfer-Encoding")
@@ -394,9 +424,6 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 					setSpoolBody(r, &prepared.encoded)
 					r.Header.Set("Content-Encoding", "zstd")
 					record.Zstd = true
-					if c.FallbackOn415 {
-						uploadDone = prepared.encoded.close
-					}
 				} else {
 					setSelectedBody(r, prepared)
 					if zstdEligible {
@@ -416,73 +443,48 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (*http.Resp
 		}
 	}
 	if err = r.Context().Err(); err != nil {
-		p.stats.errors.Add(1)
-		return nil, transport.NotSent("CANCELED", "Request canceled before upload")
+		record.Phase = "prepare"
+		return nil, localFailure(r.Context(), err, "CANCELED")
 	}
-	r.Body = lease.track(r.Body, &uploads[0], uploadDone)
-	record.Attempts = 1
+	if r.GetBody == nil && r.Body != nil && r.Body != http.NoBody {
+		input = &retainedInput{source: r.Body}
+		r.Body, _ = input.open()
+	}
 	handedToTransport = true
-	resp, err := send(r)
+	group := delivery{send: send, lease: lease, input: input, record: &record, attempts: &attempts, proxy: proxy != ""}
+	resp, err := group.forward(r)
 	if err != nil {
-		if r.Body != nil {
-			_ = r.Body.Close()
-		}
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		p.stats.errors.Add(1)
-		return nil, transport.Sent("UPSTREAM_ERROR", "上游连接或传输失败；为避免重复请求，插件未自动重发")
+		return nil, err
 	}
-	if resp == nil {
-		if r.Body != nil {
-			_ = r.Body.Close()
-		}
-		p.stats.errors.Add(1)
-		return nil, transport.Sent("UPSTREAM_ERROR", "上游传输未返回响应")
-	}
-	record.UpstreamStatus = resp.StatusCode
 	if record.Zstd && resp.StatusCode == http.StatusUnsupportedMediaType && c.FallbackOn415 {
-		// Retry the identical selected JSON once, using an independent cursor.
-		p.cooldownUntil.Store(time.Now().Add(2 * time.Minute).Unix())
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		_ = r.Body.Close()
-		if err = r.Context().Err(); err != nil {
-			return nil, transport.Sent("CANCELED", "请求已取消，未执行原文重试")
-		}
+		attempts[len(attempts)-1].stopUpload()
+		p.stats.fallbacks.Add(1)
+		record.Fallback = true
 		retry := r.Clone(r.Context())
 		setSelectedBody(retry, prepared)
 		retry.Header.Del("Content-Encoding")
-		retry.Body = lease.track(retry.Body, &uploads[1], prepared.closeOriginal)
-		record.Attempts = 2
-		record.UpstreamStatus = 0
-		p.stats.fallbacks.Add(1)
-		resp, err = send(retry)
+		resp, err = group.forward(retry)
 		if err != nil {
-			_ = retry.Body.Close()
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			p.stats.errors.Add(1)
-			return nil, transport.Sent("UPSTREAM_ERROR", "415 后的一次原文重试失败；插件不会继续重发")
+			return nil, err
 		}
-		if resp == nil {
-			_ = retry.Body.Close()
-			p.stats.errors.Add(1)
-			return nil, transport.Sent("UPSTREAM_ERROR", "原文重试未返回响应")
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			p.cooldowns.reject(route)
 		}
-		record.UpstreamStatus = resp.StatusCode
 	}
+	record.UpstreamStatus = resp.StatusCode
+	record.Protocol = resp.Proto
 	if err = decodeResponse(resp); err != nil {
-		p.stats.errors.Add(1)
-		return nil, transport.Sent("RESPONSE_ENCODING", "上游响应编码不支持或解码失败；未重发请求")
+		record.Phase = "response_decode"
+		return nil, transport.Sent("RESPONSE_ENCODING", "响应解码失败 · "+safeReason(err))
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
 	}
-	resp.Body = &releaseBody{ReadCloser: resp.Body, release: release}
-	released = true
+	streamDone := finished.hold()
+	resp.Body = observeResponse(r.Context(), resp.Body, &record, start, func() { release(); streamDone() })
 	return resp, nil
 }
 
@@ -493,7 +495,7 @@ func setSelectedBody(req *http.Request, prepared *preparedBody) {
 	}
 	req.Body = io.NopCloser(prepared.selectedReader())
 	req.ContentLength = prepared.selectedSize()
-	req.GetBody = nil
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(prepared.selectedReader()), nil }
 	req.TransferEncoding = nil
 	req.Header.Del("Content-Length")
 	req.Header.Del("Transfer-Encoding")
@@ -502,23 +504,11 @@ func setSelectedBody(req *http.Request, prepared *preparedBody) {
 func setSpoolBody(req *http.Request, body *spool) {
 	req.Body = body.reader()
 	req.ContentLength = body.size
-	req.GetBody = nil
+	req.GetBody = func() (io.ReadCloser, error) { return body.reader(), nil }
 	req.TransferEncoding = nil
 	req.Header.Del("Content-Length")
 	req.Header.Del("Transfer-Encoding")
 	if body.size == 0 {
-		req.Body = http.NoBody
-	}
-}
-
-func setBody(req *http.Request, body []byte) {
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
-	req.GetBody = nil
-	req.TransferEncoding = nil
-	req.Header.Del("Content-Length")
-	req.Header.Del("Transfer-Encoding")
-	if len(body) == 0 {
 		req.Body = http.NoBody
 	}
 }
@@ -529,15 +519,3 @@ type combinedBody struct {
 }
 
 func (b *combinedBody) Close() error { return b.closer.Close() }
-
-type releaseBody struct {
-	io.ReadCloser
-	once    sync.Once
-	release func()
-}
-
-func (b *releaseBody) Close() error {
-	err := b.ReadCloser.Close()
-	b.once.Do(b.release)
-	return err
-}
