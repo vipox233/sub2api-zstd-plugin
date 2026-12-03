@@ -168,8 +168,8 @@ func TestRequestCompressionIsByteExact(t *testing.T) {
 	if got.length != int64(len(got.body)) {
 		t.Fatalf("wrong compressed ContentLength: %d != %d", got.length, len(got.body))
 	}
-	if got.getBody {
-		t.Fatal("GetBody must remain nil to prevent net/http replay")
+	if !got.getBody {
+		t.Fatal("prepared body must support native connection recovery")
 	}
 	if got.proxy != meta.ProxyURL {
 		t.Fatal("account proxy was not preserved")
@@ -332,11 +332,11 @@ func Test415FallsBackOnceAndCachesUnsupportedEndpoint(t *testing.T) {
 		}
 		return resp, nil
 	}
-	minCooldownUntil := time.Now().Add(2 * time.Minute).Unix()
+
 	resp, err := p.RoundTrip(testRequest(t, officialURL, body), oauthMeta(body))
 	closeResponse(t, resp, err)
-	if deadline := p.cooldownUntil.Load(); deadline < minCooldownUntil || deadline > time.Now().Add(2*time.Minute).Unix() {
-		t.Fatalf("415 cooldown should end two minutes after the response, got %v", time.Unix(deadline, 0))
+	if !p.cooldowns.active(compressionRoute(oauthMeta(body), "")) {
+		t.Fatal("missing route cooldown")
 	}
 	if len(attempts) != 2 {
 		t.Fatalf("expected exactly compressed + plain attempts, got %d", len(attempts))
@@ -344,7 +344,7 @@ func Test415FallsBackOnceAndCachesUnsupportedEndpoint(t *testing.T) {
 	if attempts[0].headers.Get("Content-Encoding") != "zstd" || attempts[1].headers.Get("Content-Encoding") != "" {
 		t.Fatal("incorrect 415 fallback encoding")
 	}
-	if !bytes.Equal(attempts[1].body, body) || attempts[1].length != int64(len(body)) || attempts[1].getBody {
+	if !bytes.Equal(attempts[1].body, body) || attempts[1].length != int64(len(body)) || !attempts[1].getBody {
 		t.Fatal("fallback did not preserve raw request/replay safety")
 	}
 	if !firstBody.closed.Load() {

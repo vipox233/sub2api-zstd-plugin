@@ -175,10 +175,27 @@ test('app loads saved configuration and read-only status automatically; negative
   assert.equal(h.elements.get('stat-compressed').textContent, '2');
   assert.equal(h.elements.get('stat-saved').textContent, '-25.0%');
   assert.equal(h.elements.get('status-details').hidden, false);
-  assert.match(html, /Zstd 上传统计/);
-  assert.match(html, /HTTP 传输读取的请求体字节/);
+  assert.match(html, /传输概览/);
+  assert.match(html, /累计读体（含重试）/);
   h.disposeApp();
   assert.equal(h.intervals.size, 0);
+});
+
+test('overview uses complete paired samples, including all retry body reads', async () => {
+  let totals = {finalized:12, complete_2xx:8, failed:1, http_errors:1, canceled:1, closed_early:1,
+    retried:3, recovered:2, complete_bodies:9, original_bytes:4*MiB, selected_bytes:3*MiB, read_bytes:MiB};
+  const h = harness({autoReply:true,handlers:{'plugin.status':()=>({result:{status_json:{
+    ...snapshot, transfer_totals:totals, stats:{...snapshot.stats, socket_write_bytes:6*MiB}}}})}});
+  h.runApp(); await settle();
+  assert.equal(h.elements.get('stat-success').textContent, '8 / 12');
+  assert.equal(h.elements.get('stat-recovery').textContent, '2 / 3');
+  assert.equal(h.elements.get('stat-failures').textContent, '1');
+  assert.equal(h.elements.get('stat-net').textContent, '75.0%');
+  assert.match(h.elements.get('body-summary').textContent, /套接字累计写入 6.00 MiB/);
+  totals = {finalized:0, original_bytes:0, read_bytes:0};
+  h.elements.get('refresh').fire('click'); await settle();
+  assert.equal(h.elements.get('stat-net').textContent, '—');
+  h.disposeApp();
 });
 
 test('image cards show per-request average and image savings, then clear when no samples are present', async () => {
@@ -205,7 +222,9 @@ test('app shows recent request body sizes, image outcomes, timings and skip reas
     at: '2026-11-26T09:30:00Z', original_bytes: 4 * MiB, after_image_bytes: 2 * MiB,
     final_bytes: 2 * MiB, wire_bytes: 3 * MiB, attempts: 2, image_counts_known: true,
     images: 3, replaced: 2, cache_hits: 1, skipped: 1, skips: { no_gain: 1 },
-    image_milliseconds: 12.5, image_encode_milliseconds: 9, zstd_milliseconds: 3
+    image_milliseconds: 12.5, image_encode_milliseconds: 9, zstd_milliseconds: 3,
+    upstream_status:200, outcome:'complete', fallback_415:true, prepare_ms:18,
+    transfers:[{status:415},{status:200,evidence:'response_headers',upload_ms:20,wait_ms:25}]
   };
   let status = { ...snapshot, images: { images: 3, skips: { no_gain: 1, request_limit: 2 } },
     recent_requests: [request] };
@@ -215,13 +234,12 @@ test('app shows recent request body sizes, image outcomes, timings and skip reas
   assert.equal(h.elements.get('image-skips').textContent, '请求体超限 2 · 节省不足 1');
   assert.equal(h.elements.get('recent-table').hidden, false);
   const [row] = h.elements.get('recent-rows').children;
-  assert.equal(row.children[1].textContent, '4.00 MiB');
-  assert.equal(row.children[2].textContent, '2.00 MiB');
-  assert.equal(row.children[3].textContent, '2.00 MiB');
-  assert.equal(row.children[3].children[0].textContent, '两次合计 3.00 MiB');
-  assert.equal(row.children[4].textContent, '换 2 · 命中 1 · 跳 1 / 3');
-  assert.equal(row.children[4].title, '节省不足 1');
-  assert.equal(row.children[5].textContent, '12.5 ms / 9.0 ms / 3.0 ms');
+  const details = row.children[1].children[0];
+  assert.match(details.children[0].textContent, /200 · 完成 · 415 明文回退/);
+  assert.ok(details.children.some(line => line.textContent.includes('节省不足 1')));
+  assert.ok(details.children.some(line => line.textContent.includes('第 2 次 · 200 · 已收到响应头')));
+  assert.equal(row.children[2].textContent, '4.00 MiB → 3.00 MiB');
+  assert.equal(row.children[3].textContent, '18.0 ms / 20.0 ms / 25.0 ms');
 
   status = { ...snapshot };
   h.elements.get('refresh').fire('click'); await settle();

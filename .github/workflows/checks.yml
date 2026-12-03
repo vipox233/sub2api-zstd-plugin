@@ -37,3 +37,8 @@ jobs:
 
       - name: Build Linux amd64 plugin
         run: make build
+
+      - name: Exercise the built executable through the SDK host
+        env:
+          SUB2API_TEST_PLUGIN_BINARY: ${{ github.workspace }}/dist/bin/linux-amd64/openai-upstream-zstd
+        run: go test ./internal/plugin -run '^TestPluginSubprocessOfficialV1Protocol$' -count=1

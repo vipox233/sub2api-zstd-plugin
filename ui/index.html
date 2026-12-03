@@ -13,14 +13,61 @@
   <main class="shell">
     <header class="page-header">
       <div>
-        <p class="eyebrow">SUB2API TRANSPORT</p>
         <h1>OpenAI 上游请求压缩</h1>
         <p class="subtitle">优化内联截图和请求体，减少上传到 Codex 上游的数据量。</p>
       </div>
-      <span class="codec">v1.5.0 · JPEG / zstd</span>
+      <span class="codec">JPEG / Zstd</span>
     </header>
 
     <div id="notice" class="notice" role="status" aria-live="polite">正在读取已保存配置…</div>
+
+    <section class="panel stats-panel" aria-labelledby="stats-title">
+      <div class="section-header"><h2 id="stats-title">传输概览</h2><button id="refresh" type="button" class="button secondary compact">刷新统计</button></div>
+      <div class="stats-grid">
+        <div class="stat"><span>完整 2xx / 已结束</span><strong id="stat-success">—</strong></div>
+        <div class="stat"><span>网络重试成功 / 已重试</span><strong id="stat-recovery">—</strong></div>
+        <div class="stat"><span>传输故障</span><strong id="stat-failures">—</strong></div>
+        <div class="stat"><span>请求体净节省</span><strong id="stat-net">—</strong></div>
+      </div>
+      <p id="body-summary" class="hint"></p>
+      <p id="outcome-summary" class="hint"></p>
+      <p id="stats-time" class="muted">尚未读取</p>
+      <details><summary>查看 Zstd 与图片明细</summary>
+        <h3>Zstd</h3>
+        <div class="stats-grid">
+          <div class="stat"><span>完整压缩样本</span><strong id="stat-compressed">—</strong></div>
+          <div class="stat"><span>换图后 JSON</span><strong id="stat-before">—</strong></div>
+          <div class="stat"><span>累计读体（含重试）</span><strong id="stat-after">—</strong></div>
+          <div class="stat"><span>Zstd 净节省</span><strong id="stat-saved">—</strong></div>
+        </div>
+        <h3>图片</h3>
+        <div class="stats-grid">
+          <div class="stat"><span>已替换 / 已识别</span><strong><span id="stat-image-replaced">—</span> / <span id="stat-image-count">—</span></strong></div>
+          <div class="stat"><span>替换图片节省比例</span><strong id="stat-image-saved">—</strong></div>
+          <div class="stat"><span>缓存命中率</span><strong id="stat-image-hit">—</strong></div>
+          <div class="stat"><span>每笔成功换图平均耗时</span><strong id="stat-image-time">—</strong></div>
+        </div>
+        <p class="hint">图片节省比例按已替换图片的文件字节计算。跳过原因见下方。</p>
+        <p id="image-skips" class="hint">—</p>
+      </details>
+      <details id="status-details" hidden><summary>诊断数据 JSON</summary><pre id="status-json"></pre></details>
+      <p id="test-message" class="hint"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="recent-title">
+      <h2 id="recent-title">最近传输</h2>
+      <p class="section-description">保留最近 30 笔已结束请求，展开一行可查看每次尝试及故障原因。</p>
+      <p id="recent-empty" class="hint">暂无记录</p>
+      <div id="recent-table" class="table-scroll" tabindex="0" role="region" aria-label="最近传输明细" hidden>
+        <table class="recent-table">
+          <thead><tr>
+            <th scope="col">完成时间</th><th scope="col">结果</th><th scope="col">原始 → 累计读体</th>
+            <th scope="col">准备 / 上传 / 等首字节</th>
+          </tr></thead>
+          <tbody id="recent-rows"></tbody>
+        </table>
+      </div>
+    </section>
 
     <form id="config-form" novalidate>
       <fieldset id="config-fields" disabled>
@@ -89,7 +136,7 @@
           <p id="memory-budget" class="hint budget">每个缓冲超过 8 MiB 时溢写匿名临时文件。</p>
           <label class="checkbox-row" for="fallback_on_415">
             <input id="fallback_on_415" type="checkbox" checked>
-            <span><strong>上游返回 HTTP 415 时，回退一次未压缩请求</strong><small>回退后暂停 Zstd 2 分钟，图片优化照常生效。</small></span>
+            <span><strong>上游返回 HTTP 415 时，回退一次未压缩请求</strong><small>明文回退成功后，同一账号与代理组合暂停 Zstd 两分钟。</small></span>
           </label>
           <div class="field proxy-field">
             <label for="proxy_mode">上游代理</label>
@@ -171,55 +218,6 @@
           <p id="save-state" class="save-state">配置已同步</p>
         </div>
     </form>
-
-    <section class="panel stats-panel" aria-labelledby="stats-title">
-      <div class="section-header"><h2 id="stats-title">Zstd 上传统计</h2><button id="refresh" type="button" class="button secondary compact">刷新统计</button></div>
-      <p class="section-description">统计当前进程使用 Zstd 的请求，重启后清零。</p>
-      <div class="stats-grid">
-        <div class="stat"><span>压缩次数</span><strong id="stat-compressed">—</strong></div>
-        <div class="stat"><span>压缩前体积</span><strong id="stat-before">—</strong></div>
-        <div class="stat"><span>上传体积</span><strong id="stat-after">—</strong></div>
-        <div class="stat"><span>体积减少比例</span><strong id="stat-saved">—</strong></div>
-      </div>
-      <p class="hint">上传体积按 HTTP 传输读取的请求体字节计量，包含 415 回退时读取的字节。系统网卡流量还包括协议开销。</p>
-      <p id="stats-time" class="muted">尚未读取</p>
-      <p id="test-message" class="hint">本地自检验证压缩和解压是否一致；不会发起 OpenAI 请求，也不代表已通过上游实测。</p>
-      <details id="status-details" hidden><summary>查看详细统计</summary><pre id="status-json"></pre></details>
-    </section>
-
-    <section class="panel stats-panel" aria-labelledby="image-stats-title">
-      <h2 id="image-stats-title">图片优化统计</h2>
-      <div class="stats-grid">
-        <div class="stat"><span>原始请求体</span><strong id="stat-image-before">—</strong></div>
-        <div class="stat"><span>换图后</span><strong id="stat-image-after">—</strong></div>
-        <div class="stat"><span>换图节省比例</span><strong id="stat-image-saved">—</strong></div>
-        <div class="stat"><span>上传体积</span><strong id="stat-image-wire">—</strong></div>
-        <div class="stat"><span>图片缓存命中率</span><strong id="stat-image-hit">—</strong></div>
-        <div class="stat"><span>已识别图片</span><strong id="stat-image-count">—</strong></div>
-        <div class="stat"><span>替换次数</span><strong id="stat-image-replaced">—</strong></div>
-        <div class="stat"><span>平均换图耗时</span><strong id="stat-image-time">—</strong></div>
-      </div>
-      <p class="hint">请求体积含跳过换图的请求。节省比例按已替换图片的文件体积计算，平均耗时按有替换的请求计算。</p>
-      <div class="skip-summary">
-        <h3>跳过原因</h3>
-        <p id="image-skips" class="hint">—</p>
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="recent-title">
-      <h2 id="recent-title">最近请求</h2>
-      <p class="section-description">最近 30 条已完成请求。耗时依次为换图、冷编码累计和 Zstd。</p>
-      <p id="recent-empty" class="hint">暂无记录</p>
-      <div id="recent-table" class="table-scroll" tabindex="0" role="region" aria-label="最近请求明细" hidden>
-        <table class="recent-table">
-          <thead><tr>
-            <th scope="col">完成时间</th><th scope="col">原始</th><th scope="col">换图后</th>
-            <th scope="col">最终上传</th><th scope="col">图片</th><th scope="col">耗时</th>
-          </tr></thead>
-          <tbody id="recent-rows"></tbody>
-        </table>
-      </div>
-    </section>
 
     <footer>
       <p>在宿主「插件管理」中启用并设置灰度后才会接管流量。同一时间只能启用一个 OAuth 传输插件；停用本插件可恢复 Sub2API 内置转发。</p>

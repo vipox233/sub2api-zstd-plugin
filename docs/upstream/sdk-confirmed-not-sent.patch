@@ -1,0 +1,83 @@
+diff --git a/sdk/server_test.go b/sdk/server_test.go
+index 3d7fb30..ae2a20b 100644
+--- a/sdk/server_test.go
++++ b/sdk/server_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
+@@ -167,6 +168,22 @@ func TestErrorFrames(t *testing.T) {
+ 		}
+ 	})
+ 
++	t.Run("prepared locally with explicit preflight evidence", func(t *testing.T) {
++		p := newFullPlugin()
++		p.roundTrip = func(r *http.Request, _ *sdk.RequestMeta) (*http.Response, error) {
++			if _, err := io.Copy(io.Discard, r.Body); err != nil {
++				return nil, err
++			}
++			return nil, transport.ConfirmedNotSent("TCP_DIAL", "connection refused")
++		}
++		h := plugintest.New(t, p)
++		req, _ := http.NewRequest(http.MethodPost, server.URL, strings.NewReader("prepared locally"))
++		_, err := h.Forward(ctx, req, meta)
++		var te *hostemu.TransportError
++		if !errors.As(err, &te) || te.RequestSent || te.Code != "TCP_DIAL" {
++			t.Fatalf("got %v", err)
++		}
++	})
+ 	t.Run("plain error is sent", func(t *testing.T) {
+ 		p := newFullPlugin()
+ 		p.roundTrip = func(*http.Request, *sdk.RequestMeta) (*http.Response, error) { return nil, errors.New("boom") }
+diff --git a/sdk/transport/error.go b/sdk/transport/error.go
+index f9d4109..ae74463 100644
+--- a/sdk/transport/error.go
++++ b/sdk/transport/error.go
+@@ -65,6 +65,18 @@ func Wrap(err error, code string, requestSent bool) *Error {
+ 	return &Error{Code: code, Message: err.Error(), RequestSent: requestSent, Err: err}
+ }
+ 
++// ConfirmedNotSent is for plugins that have independent evidence that no
++// business request was dispatched, even after reading the SDK input locally.
++// Use NotSent for ordinary preflight errors and Sent for ambiguous writes.
++func ConfirmedNotSent(code, message string) error {
++	return confirmedPreflight{cause: NotSent(code, message)}
++}
++
++type confirmedPreflight struct{ cause *Error }
++
++func (e confirmedPreflight) Error() string { return e.cause.Error() }
++func (e confirmedPreflight) Unwrap() error { return e.cause }
++
+ // Code 返回错误码；非 *Error 时返回 CodeUpstreamError（上下文取消返回 CodeCanceled）。
+ func Code(err error) string {
+ 	var te *Error
+@@ -83,6 +95,11 @@ func Code(err error) string {
+ //   - DNS 解析、TCP/代理拨号、TLS 握手、证书校验失败：发生在写请求之前，判为未发出。
+ //   - 其余（包括上下文取消、连接被重置、读响应失败）：无法证明未发出，判为已发出。
+ func RequestSent(err error, bodyTouched bool) bool {
++	// Only an explicit outermost proof may override a locally consumed body.
++	// A wrapped or joined ambiguous failure retains the conservative default.
++	if _, ok := err.(confirmedPreflight); ok {
++		return false
++	}
+ 	if bodyTouched {
+ 		return true
+ 	}
+diff --git a/sdk/transport/transport_test.go b/sdk/transport/transport_test.go
+index 82a050d..5011e6d 100644
+--- a/sdk/transport/transport_test.go
++++ b/sdk/transport/transport_test.go
+@@ -36,6 +36,8 @@ func TestRequestSentClassification(t *testing.T) {
+ 		{"not sent marker", NotSent("X", "x"), false, false},
+ 		{"sent marker", Sent("X", "x"), false, true},
+ 		{"wrap not sent", Wrap(errors.New("inner"), "X", false), false, false},
++		{"prepared here, never dispatched", ConfirmedNotSent("TCP_DIAL", "connection refused"), true, false},
++		{"mixed evidence", errors.Join(Sent("WRITE", "uncertain"), ConfirmedNotSent("TCP_DIAL", "refused")), true, true},
+ 		{"body touched wins", NotSent("X", "x"), true, true},
+ 		{"dial but touched", dialErr, true, true},
+ 	}
