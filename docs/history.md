@@ -1,5 +1,10 @@
 # History
 
+## Repository documentation — 2026-12-03
+
+- Refresh the public README, add a data-backed bandwidth chart and request-flow diagram, preserve version-independent installation instructions and document the signed release workflow.
+- Retain PR #5's contribution templates and repository hygiene; archive transient validation snapshots in Git history.
+
 ## 1.6.0 candidate — 2026-12-03
 
 - Restore replayable body cursors, one-shot preflight recovery and route-local 415 negotiation. Preserve connection pools for encoding-only configuration changes.

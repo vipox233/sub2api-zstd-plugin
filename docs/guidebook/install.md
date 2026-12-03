@@ -2,13 +2,13 @@
 
 ## 升级
 
-1. 在 Sub2API 后台的插件管理上传 `openai-upstream-zstd-1.5.0-linux-amd64.s2plugin`。插件 ID 为 `cn.vipox.openai-upstream-zstd`，发行方为 `vipox-zstd-20261104`。
+1. 从 [Releases](https://github.com/vipox233/sub2api-zstd-plugin/releases/latest) 下载最新的 `openai-upstream-zstd-<version>-linux-amd64.s2plugin`，在 Sub2API 后台的插件管理上传。插件 ID 为 `cn.vipox.openai-upstream-zstd`，发行方为 `vipox-zstd-20261104`。
 2. 读取当前配置。已保存的图片开关、Zstd 设置、代理、请求体上限、准备并发、画质、单门槛和超时沿用旧值。v1.2.x 的长边和双门槛设置迁移为 1080p 与 8 KiB，旧默认 Q92 迁移为 Q78，较新版本显式保存的画质沿用。
 3. 若旧配置保留 64 MiB 换图上限，把「最大换图请求体」设为 0 即可处理更大的请求。开启图片优化并保存，从同一 HTTP 对话发送两轮带图消息，在「最近传输」展开一笔请求，查看累计读体、缓存命中和跳过原因。
 
 ## 首次安装
 
-从构建产物 `trusted-publisher.yaml` 取出对应公钥，合并到宿主 `config.yaml` 的 `plugins.trusted_publishers`。宿主读取配置后即可上传并启用 Linux amd64 签名包。0.2.23 处于清单允许范围，启用时宿主可能要求接受未实测的宿主版本。
+从同一 Release 下载 `trusted-publisher.yaml`，取出对应公钥，合并到宿主 `config.yaml` 的 `plugins.trusted_publishers`。宿主读取配置后即可上传并启用 Linux amd64 签名包。0.2.23 处于清单允许范围，启用时宿主可能要求接受未实测的宿主版本。
 
 ## 日常配置
 
@@ -18,5 +18,15 @@
 - Zstd 支持等级 1–9。当前 Go 编码器按 1–2、3–5、6–9 分别映射为快速、标准、高压缩。窗口可选 1、2、4、8、16 或 32 MiB。大请求使用临时目录中的匿名文件。
 - 先看「完整 2xx / 已结束」「网络重试成功 / 已重试」及净节省，遇到故障展开最近传输。DNS、代理或 TLS 错误发生于获取业务连接之前；`written_locally` 表示本地写完。在 415 明文回退成功后，仅该账号与代理组合暂停 Zstd 两分钟。详细定义见[传输说明](../transport.md)。
 - 灰度时保留当前压缩、画质与代理配置，按大小和接口分组对比完整 2xx、失败阶段、读体、套接字写入和宿主首 token 时间。需要回退时可恢复上一签名包或停用绑定，先让在途响应结束。
+
+## 图片处理细节
+
+普通图按 1920 × 1080 等比缩入，竖图对调宽高。长短边比达到 3:1 的图按短边上限等比缩小。显式 `detail: original` 使用原始像素尺寸并尝试重编码。静态 PNG 支持透明、16 位和 eXIf；带 MPF 或尾部数据的 JPEG 使用主图。动画 PNG、坏图、超限图及收益不足的图沿用原图。
+
+同一原图在相同配置和插件版本下生成相同 JPEG，缓存按图片内容及转换参数索引，供历史图、续轮与工具图共享。升级改变图片表示时，上游可能重新计算已有前缀。
+
+## 请求准备与资源
+
+默认 Zstd level 5、8 MiB 匹配窗口、512 MiB 换图后请求体上限。大请求准备并发默认 4，上传前释放准备名额。原始和压缩后的请求体各自超过 8 MiB 时使用匿名临时文件。更多细节见[传输架构](../transport.md)。
 
 参见[本地验证和实测范围](../validation.md)。

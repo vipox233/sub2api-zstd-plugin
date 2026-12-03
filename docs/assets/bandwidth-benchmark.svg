@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" role="img" aria-labelledby="title desc">
+<title id="title">Request body savings — v1.5.0 benchmark</title>
+<desc id="desc">Four synthetic examples, final request payload compared with original JSON. Six 4K screenshots saved 98.42 percent, four history screenshots 96.33 percent, one 4K screenshot 98.13 percent, long text 41.20 percent.</desc>
+<rect x="1" y="1" width="898" height="328" rx="16" fill="#f8fafc" stroke="#dbe4ee"/>
+<g font-family="system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Arial, sans-serif" fill="#172033">
+<text x="28" y="38" font-size="21" font-weight="650">Less data, same HTTP pipeline</text>
+<text x="28" y="60" font-size="12.5" fill="#58677c">v1.5.0 · synthetic requests · image optimization enabled</text>
+<rect x="560" y="35" width="12" height="12" rx="3" fill="#2563eb"/><text x="579" y="45" font-size="12" fill="#475569">Final body</text>
+<rect x="670" y="35" width="12" height="12" rx="3" fill="#dbe7f5"/><text x="689" y="45" font-size="12" fill="#475569">Bytes saved</text>
+<text x="28" y="91" font-size="11" font-weight="600" fill="#64748b">REQUEST</text>
+<text x="272" y="91" font-size="11" font-weight="600" fill="#64748b">SHARE OF ORIGINAL JSON</text>
+<text x="652" y="91" font-size="11" font-weight="600" fill="#64748b">ORIGINAL → FINAL</text>
+<text x="870" y="91" text-anchor="end" font-size="11" font-weight="600" fill="#64748b">SAVED</text>
+<text x="28" y="124" font-size="13.5" font-weight="500">Six 4K screenshots</text>
+<rect x="272" y="108" width="355" height="19" rx="4" fill="#dbe7f5"/>
+<rect x="272" y="108" width="5.61" height="19" rx="2" fill="#2563eb"/>
+<text x="652" y="123" font-size="13" fill="#475569">104.01 → 1.65 MB</text>
+<text x="870" y="123" text-anchor="end" font-size="16" font-weight="700" fill="#1d4ed8">98.42%</text>
+<text x="28" y="173" font-size="13.5" font-weight="500">Four history screenshots</text>
+<rect x="272" y="157" width="355" height="19" rx="4" fill="#dbe7f5"/>
+<rect x="272" y="157" width="13.03" height="19" rx="2" fill="#2563eb"/>
+<text x="652" y="172" font-size="13" fill="#475569">30.92 → 1.14 MB</text>
+<text x="870" y="172" text-anchor="end" font-size="16" font-weight="700" fill="#1d4ed8">96.33%</text>
+<text x="28" y="222" font-size="13.5" font-weight="500">Single 4K screenshot</text>
+<rect x="272" y="206" width="355" height="19" rx="4" fill="#dbe7f5"/>
+<rect x="272" y="206" width="6.64" height="19" rx="2" fill="#2563eb"/>
+<text x="652" y="221" font-size="13" fill="#475569">17.32 → 0.32 MB</text>
+<text x="870" y="221" text-anchor="end" font-size="16" font-weight="700" fill="#1d4ed8">98.13%</text>
+<text x="28" y="271" font-size="13.5" font-weight="500">Long text</text>
+<rect x="272" y="255" width="355" height="19" rx="4" fill="#dbe7f5"/>
+<rect x="272" y="255" width="208.74" height="19" rx="2" fill="#2563eb"/>
+<text x="652" y="270" font-size="13" fill="#475569">3.67 → 2.16 MB</text>
+<text x="870" y="270" text-anchor="end" font-size="16" font-weight="700" fill="#1d4ed8">41.20%</text>
+<path d="M28 304 H872" stroke="#dbe4ee"/>
+<text x="28" y="320" font-size="10.5" fill="#64748b">MB = 1,000,000 bytes · Reproducible benchmark: docs/validation.md · Payload size, not end-to-end latency</text>
+</g>
+</svg>
