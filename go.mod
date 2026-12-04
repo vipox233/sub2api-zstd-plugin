@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/andybalholm/brotli v1.2.0
 	github.com/feeeei/sub2api-plugin-framework v0.0.0-20260924064648-d84fcd4fe708
-	github.com/klauspost/compress v1.18.2
+	github.com/klauspost/compress v1.20.5
 	golang.org/x/net v0.58.0
 )
 
