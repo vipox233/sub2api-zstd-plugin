@@ -11,6 +11,9 @@ import (
 )
 
 const (
+	imageFit360            = "fit360"
+	imageFit540            = "fit540"
+	imageFit720            = "fit720"
 	imageFit1080           = "fit1080"
 	imageFit1440           = "fit1440"
 	imageOriginal          = "original"
@@ -36,6 +39,7 @@ type Config struct {
 	ImageMaxBodyBytes            int64  `json:"image_max_body_bytes"`
 	ImageResizeMode              string `json:"image_resize_mode"`
 	ImageToolResizeMode          string `json:"image_tool_resize_mode"`
+	ImageHistoryMode             string `json:"image_history_mode,omitempty"`
 	ImageJPEGQuality             int    `json:"image_jpeg_quality"`
 	ImageMinSavingsBytes         int    `json:"image_min_savings_bytes"`
 	ImageWorkers                 int    `json:"image_workers"`
@@ -49,7 +53,7 @@ func DefaultConfig() Config {
 		CompressionEnabled: true, MinBodyBytes: 1024, MaxBodyBytes: 512 << 20,
 		MaxInFlight: 4, FallbackOn415: true, ResponseHeaderTimeoutSeconds: 600, ProxyMode: "account",
 		ZstdLevel: 5, ZstdWindowMiB: 8,
-		ImageResizeMode: imageFit1080, ImageToolResizeMode: imageFit1440,
+		ImageResizeMode: imageFit1080, ImageToolResizeMode: imageFit1440, ImageHistoryMode: "off",
 		ImageJPEGQuality: defaultImageQuality, ImageMinSavingsBytes: defaultImageMinSavings,
 		ImageTimeoutSeconds: 30, ImagePNGBackground: "white",
 	}
@@ -139,14 +143,19 @@ func DecodeConfig(raw []byte) (Config, error) {
 		return Config{}, errors.New("image_jpeg_quality 必须在 1–100 之间")
 	}
 	switch c.ImageResizeMode {
-	case imageFit1080, imageFit1440, imageOriginal:
+	case imageFit720, imageFit1080, imageFit1440, imageOriginal:
 	default:
-		return Config{}, errors.New("image_resize_mode 必须为 fit1080、fit1440 或 original")
+		return Config{}, errors.New("image_resize_mode 必须为 fit720、fit1080、fit1440 或 original")
 	}
 	switch c.ImageToolResizeMode {
-	case imageFit1080, imageFit1440, imageOriginal, imageFollow:
+	case imageFit720, imageFit1080, imageFit1440, imageOriginal, imageFollow:
 	default:
-		return Config{}, errors.New("image_tool_resize_mode 必须为 fit1080、fit1440、original 或 follow")
+		return Config{}, errors.New("image_tool_resize_mode 必须为 fit720、fit1080、fit1440、original 或 follow")
+	}
+	switch c.ImageHistoryMode {
+	case "off", imageFit540, imageFit360:
+	default:
+		return Config{}, errors.New("image_history_mode 必须为 off、fit540 或 fit360")
 	}
 	if c.ImageWorkers < 0 || c.ImageWorkers > 32 {
 		return Config{}, errors.New("image_workers 必须在 0–32 之间，0 表示自动")

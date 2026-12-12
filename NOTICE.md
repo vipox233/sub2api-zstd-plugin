@@ -39,7 +39,8 @@ TTFT changes are not included.
 ## Other dependencies
 
 - github.com/klauspost/compress v1.18.2: zstd encoder/decoder.
-- github.com/andybalholm/brotli v1.2.0: streaming Brotli response decoder.
+- github.com/andybalholm/brotli v1.3.0: streaming Brotli response decoder.
+- golang.org/x/image v0.49.0: static WebP decoding. See LICENSE-Go.txt.
 - hashicorp/go-plugin, gRPC and protobuf: local host/plugin IPC.
 
 Each dependency retains its own license and notices in vendor/. See go.mod,

@@ -1,5 +1,11 @@
 # History
 
+## 1.7.0 candidate — 2026-12-12
+
+- Reduce repeated uploads with optional history profiles and static WebP support. Keep the latest image group together and preserve original-size requests. Reuse idle connections for up to three minutes and isolate TLS sessions by transport.
+- Show upload, upstream wait and first output text separately. Fix saving settings in the host sandbox. Add profile, decoder, stream, UI and downgrade tests.
+- [Loopback measurements](validation.md#repeated-upload) compare the signed 1.6.0 source and new settings at 5 Mbps. Live model latency and image fidelity depend on the workload.
+
 ## Repository documentation — 2026-12-03
 
 - Refresh the public README, add a data-backed bandwidth chart and request-flow diagram, preserve version-independent installation instructions and document the signed release workflow.

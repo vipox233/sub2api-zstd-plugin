@@ -164,7 +164,7 @@ func (o *imageOptimizer) encodeFlight(key imageCacheKey, flight *imageFlight, sr
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	switch flight.result.reason {
-	case "", "no_gain", "format_or_limit", "invalid_png", "animated_png", "invalid_jpeg":
+	case "", "no_gain", "format_or_limit", "invalid_png", "animated_png", "invalid_jpeg", "invalid_webp", "animated_webp":
 		e := o.recent.PushFront(cachedImage{key: key, result: flight.result, touched: time.Now()})
 		o.cache[key] = e
 		o.bytes += len(flight.result.url)
@@ -204,6 +204,7 @@ type imageOutcome struct {
 	source    int
 	cacheHit  bool
 	candidate bool
+	reduced   bool
 	encode    time.Duration
 }
 
@@ -236,12 +237,21 @@ func (o *imageOptimizer) optimizePart(ctx context.Context, raw *spool, part imag
 	} else if part.toolOutput && c.ImageToolResizeMode != imageFollow {
 		mode = c.ImageToolResizeMode
 	}
+	quality := c.ImageJPEGQuality
+	if part.history && mode != imageOriginal {
+		switch c.ImageHistoryMode {
+		case imageFit540:
+			mode, quality, out.reduced = imageFit540, min(quality, 60), true
+		case imageFit360:
+			mode, quality, out.reduced = imageFit360, min(quality, 48), true
+		}
+	}
 	background := c.ImagePNGBackground
-	if src.format != imagePNG {
+	if src.format == imageJPEG {
 		background = ""
 	}
 	key := imageCacheKey{source: digest, profile: imageProfile{
-		Quality: c.ImageJPEGQuality, ResizeMode: mode, MinSavings: c.ImageMinSavingsBytes, Background: background,
+		Quality: quality, ResizeMode: mode, MinSavings: c.ImageMinSavingsBytes, Background: background,
 	}}
 	out.source = size
 	out.result, out.cacheHit, out.encode = o.resolve(ctx, key, src, size, time.Duration(c.ImageTimeoutSeconds)*time.Second)
@@ -315,6 +325,10 @@ func (o *imageOptimizer) optimize(ctx context.Context, b *preparedBody, c Config
 			start: out.part.url.start + 1, end: out.part.url.end - 1, url: out.result.url,
 		})
 		b.sizeDelta += int64(len(out.result.url)) - original
+		if out.reduced {
+			report.HistoryReplaced++
+			report.HistorySavedBytes += original - int64(len(out.result.url))
+		}
 		report.Replaced++
 		report.SourceImageBytes += int64(out.source)
 		report.JPEGImageBytes += int64(out.result.bytes)

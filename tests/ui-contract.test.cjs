@@ -22,6 +22,7 @@ const defaults = {
   image_max_body_bytes: 0,
   image_resize_mode: 'fit1080',
   image_tool_resize_mode: 'fit1440',
+  image_history_mode: 'off',
   image_jpeg_quality: 78,
   image_min_savings_bytes: 8192,
   image_workers: 0,
@@ -239,7 +240,7 @@ test('app shows recent request body sizes, image outcomes, timings and skip reas
   assert.ok(details.children.some(line => line.textContent.includes('节省不足 1')));
   assert.ok(details.children.some(line => line.textContent.includes('第 2 次 · 200 · 已收到响应头')));
   assert.equal(row.children[2].textContent, '4.00 MiB → 3.00 MiB');
-  assert.equal(row.children[3].textContent, '18.0 ms / 20.0 ms / 25.0 ms');
+  assert.deepEqual(row.children.slice(3).map(cell => cell.textContent), ['18.0 ms', '20.0 ms', '25.0 ms', '—']);
 
   status = { ...snapshot };
   h.elements.get('refresh').fire('click'); await settle();
@@ -407,5 +408,47 @@ test('save timeout tells the user to reconcile actual state and leaves the form 
   assert.match(h.elements.get('notice').textContent, /核对实际保存结果/);
   assert.equal(h.elements.get('reload').disabled, false);
   assert.equal(h.elements.get('save').disabled, false);
+  h.disposeApp();
+});
+
+test('fast preset changes image settings without auto-saving or changing routing and concurrency', async () => {
+  const { image_history_mode, ...legacy } = defaults;
+  const h = harness({ autoReply: true, config: {
+    ...legacy, proxy_mode: 'direct', max_in_flight: 2, image_workers: 3
+  } });
+  h.runApp(); await settle();
+  assert.equal(h.elements.get('image_history_mode').value, 'off');
+  h.elements.get('preset-fast').fire('click'); await settle();
+  assert.equal(h.callTypes().includes('config.save'), false);
+  assert.equal(h.elements.get('image_enabled').checked, true);
+  assert.equal(h.elements.get('image_resize_mode').value, 'fit720');
+  assert.equal(h.elements.get('image_tool_resize_mode').value, 'fit720');
+  assert.equal(h.elements.get('image_history_mode').value, 'fit540');
+  assert.equal(h.elements.get('image_jpeg_quality').value, '68');
+  assert.equal(h.elements.get('save').attrs.type, 'button');
+  h.elements.get('save').fire('click'); await settle();
+  const saved = h.messages.find(m => m.type === 'config.save').config;
+  assert.equal(saved.image_history_mode, 'fit540');
+  assert.equal(saved.proxy_mode, 'direct');
+  assert.equal(saved.max_in_flight, 2);
+  assert.equal(saved.image_workers, 3);
+  h.disposeApp();
+});
+
+test('first text median excludes HTTP errors and body-only samples, then clears on refresh', async () => {
+  const ok = { upstream_status: 200, outcome: 'complete', first_body_ms: 35 };
+  const noText = [ok, { ...ok, upstream_status: 429, first_text_ms: 40 }];
+  let recent = [
+    { ...ok, first_text_ms: 30000 }, ...noText,
+    { ...ok, first_text_ms: 800 }, { ...ok, upstream_status: 201, first_text_ms: 1500 }
+  ];
+  const h = harness({ autoReply: true, handlers: { 'plugin.status': () => ({ result: {
+    status_json: { ...snapshot, recent_requests: recent }
+  } }) } });
+  h.runApp(); await settle();
+  assert.equal(h.elements.get('latency-text').textContent, '1.50 s');
+  recent = noText;
+  h.elements.get('refresh').fire('click'); await settle();
+  assert.equal(h.elements.get('latency-text').textContent, '—');
   h.disposeApp();
 });

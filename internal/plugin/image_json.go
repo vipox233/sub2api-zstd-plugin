@@ -26,6 +26,7 @@ type imagePart struct {
 	url        jsonRange
 	keepSize   bool
 	toolOutput bool
+	history    bool
 }
 
 type imageParts struct {
@@ -55,6 +56,7 @@ type jsonImageScanner struct {
 func scanImageRequest(ctx context.Context, raw *spool) (imageParts, error) {
 	s := jsonImageScanner{ctx: ctx, raw: raw, input: bufio.NewReaderSize(raw.section(0, raw.size), copyChunkBytes)}
 	var images imageParts
+	latestStart := 0
 	if _, err := s.next(); err != nil {
 		return images, err
 	}
@@ -67,6 +69,11 @@ func scanImageRequest(ctx context.Context, raw *spool) (imageParts, error) {
 			if err != nil {
 				return err
 			}
+			// Keep all images in the newest image-bearing item together.
+			// Trailing text or reasoning items must not age this group.
+			if len(item.parts)+item.extra > 0 {
+				latestStart = len(images.parts)
+			}
 			images.parts = append(images.parts, item.parts...)
 			images.extra += item.extra
 			images.extraBytes += item.extraBytes
@@ -78,6 +85,9 @@ func scanImageRequest(ctx context.Context, raw *spool) (imageParts, error) {
 	}
 	if _, err := s.next(); err != io.EOF {
 		return imageParts{}, errImageJSON
+	}
+	for i := range latestStart {
+		images.parts[i].history = true
 	}
 	return images, ctx.Err()
 }

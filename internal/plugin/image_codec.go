@@ -15,6 +15,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -59,6 +61,7 @@ type imageFormat uint8
 const (
 	imagePNG imageFormat = iota
 	imageJPEG
+	imageWebP
 )
 
 func (f imageFormat) limits() (size, pixels int) {
@@ -85,7 +88,7 @@ func inspectImageDataURL(ctx context.Context, raw *spool, span jsonRange) (image
 		return imageSource{}, "invalid_data_url"
 	}
 	switch mime {
-	case "data:image/png;base64,", jpegDataURLPrefix, "data:image/jpg;base64,", "data:application/octet-stream;base64,":
+	case "data:image/png;base64,", "data:image/webp;base64,", jpegDataURLPrefix, "data:image/jpg;base64,", "data:application/octet-stream;base64,":
 	default:
 		return imageSource{}, "format_or_limit"
 	}
@@ -105,7 +108,9 @@ func inspectImageDataURL(ctx context.Context, raw *spool, span jsonRange) (image
 	switch {
 	case bytes.HasPrefix(magic[:n], pngMagic) && (mime == "data:image/png;base64," || mime == "data:application/octet-stream;base64,"):
 		source.format = imagePNG
-	case n >= 2 && magic[0] == 0xff && magic[1] == 0xd8 && mime != "data:image/png;base64,":
+	case bytes.HasPrefix(magic[:n], []byte("RIFF")) && (mime == "data:image/webp;base64," || mime == "data:application/octet-stream;base64,"):
+		source.format = imageWebP
+	case n >= 2 && magic[0] == 0xff && magic[1] == 0xd8 && (mime == jpegDataURLPrefix || mime == "data:image/jpg;base64," || mime == "data:application/octet-stream;base64,"):
 		source.format = imageJPEG
 	default:
 		return imageSource{}, "format_or_limit"
@@ -242,7 +247,15 @@ func transcodeImage(ctx context.Context, raw []byte, format imageFormat, profile
 	if len(raw) > maxBytes {
 		return imageResult{reason: "format_or_limit"}
 	}
-	// Check dimensions before either decoder allocates a pixel buffer.
+	// Check dimensions before any decoder allocates a pixel buffer.
+	var orientation int
+	if format == imageWebP {
+		var reason string
+		orientation, reason = stillWebPOrientation(ctx, raw)
+		if reason != "" {
+			return imageResult{reason: reason}
+		}
+	}
 	read := func() io.Reader { return contextImageReader{ctx, bytes.NewReader(raw)} }
 	config, _, err := image.DecodeConfig(read())
 	if err != nil {
@@ -252,14 +265,13 @@ func transcodeImage(ctx context.Context, raw []byte, format imageFormat, profile
 	if w <= 0 || h <= 0 || w > imageMaxSourceEdge || h > imageMaxSourceEdge || w > maxPixels/h {
 		return imageResult{reason: "format_or_limit"}
 	}
-	var orientation int
 	if format == imageJPEG {
 		var ok bool
 		orientation, ok = stillJPEGOrientation(ctx, raw)
 		if !ok {
 			return imageResult{reason: imageCodecReason(ctx, format)}
 		}
-	} else {
+	} else if format == imagePNG {
 		var reason string
 		orientation, reason = stillPNGOrientation(ctx, raw)
 		if reason != "" {
@@ -278,11 +290,16 @@ func transcodeImage(ctx context.Context, raw []byte, format imageFormat, profile
 	dw, dh := targetImageSize(w, h, profile)
 	whiteBackground := profile.Background != "black"
 	if dw != w || dh != h {
-		img = scaleImage(ctx, img, dw, dh, whiteBackground)
+		switch profile.ResizeMode {
+		case imageFit360, imageFit540, imageFit720:
+			img = scaleImageArea(ctx, img, dw, dh, whiteBackground)
+		default:
+			img = scaleImage(ctx, img, dw, dh, whiteBackground)
+		}
 		if img == nil {
 			return imageResult{reason: "timeout"}
 		}
-	} else if format == imagePNG {
+	} else if format != imageJPEG {
 		if opaque, ok := source.(interface{ Opaque() bool }); !ok || !opaque.Opaque() {
 			img = flattenedImage{Image: img, pixel: imagePixelReader(img, whiteBackground)}
 		}
@@ -317,6 +334,9 @@ func imageCodecReason(ctx context.Context, format imageFormat) string {
 	}
 	if format == imageJPEG {
 		return "invalid_jpeg"
+	}
+	if format == imageWebP {
+		return "invalid_webp"
 	}
 	return "invalid_png"
 }
@@ -358,13 +378,20 @@ func targetImageSize(w, h int, profile imageProfile) (int, int) {
 	long, short := max(w, h), min(w, h)
 	var numerator, denominator int
 	switch profile.ResizeMode {
-	case imageFit1080, imageFit1440:
+	case imageFit360, imageFit540, imageFit720, imageFit1080, imageFit1440:
 		longLimit, shortLimit := 1920, 1080
-		if profile.ResizeMode == imageFit1440 {
+		switch profile.ResizeMode {
+		case imageFit360:
+			longLimit, shortLimit = 640, 360
+		case imageFit540:
+			longLimit, shortLimit = 960, 540
+		case imageFit720:
+			longLimit, shortLimit = 1280, 720
+		case imageFit1440:
 			longLimit, shortLimit = 2560, 1440
 		}
 		numerator, denominator = shortLimit, short
-		if long < 3*short && longLimit*short < shortLimit*long {
+		if (long < 3*short || profile.ResizeMode == imageFit360 || profile.ResizeMode == imageFit540) && longLimit*short < shortLimit*long {
 			numerator, denominator = longLimit, long
 		}
 	default:
@@ -375,6 +402,44 @@ func targetImageSize(w, h int, profile imageProfile) (int, int) {
 	}
 	return max(1, (w*numerator+denominator/2)/denominator),
 		max(1, (h*numerator+denominator/2)/denominator)
+}
+
+// Average the source area covered by each destination pixel. Center sampling
+// loses thin strokes at integer scale factors such as 1080p to 360p. Integer
+// overlaps also keep the output stable across caches and architectures.
+func scaleImageArea(ctx context.Context, src image.Image, dw, dh int, whiteBackground bool) image.Image {
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	pixel := imagePixelReader(src, whiteBackground)
+	// The combined x/y weights sum to w*h. RGBA() supplies 16-bit channels.
+	// With the pixel limit in effect these sums need at most 42 bits.
+	denom := uint64(w*h) * 257
+	for y := range dh {
+		if ctx.Err() != nil {
+			return nil
+		}
+		top, bottom := y*h, (y+1)*h
+		row := out.Pix[y*out.Stride:]
+		for x := range dw {
+			left, right := x*w, (x+1)*w
+			var rs, gs, bs uint64
+			for sy := top / dh; sy*dh < bottom; sy++ {
+				wy := min(bottom, (sy+1)*dh) - max(top, sy*dh)
+				for sx := left / dw; sx*dw < right; sx++ {
+					wx := min(right, (sx+1)*dw) - max(left, sx*dw)
+					weight := uint64(wx * wy)
+					r, g, b := pixel(bounds.Min.X+sx, bounds.Min.Y+sy)
+					rs += uint64(r) * weight
+					gs += uint64(g) * weight
+					bs += uint64(b) * weight
+				}
+			}
+			i := 4 * x
+			row[i], row[i+1], row[i+2], row[i+3] = byte((rs+denom/2)/denom), byte((gs+denom/2)/denom), byte((bs+denom/2)/denom), 255
+		}
+	}
+	return out
 }
 
 type sampleAxis struct {

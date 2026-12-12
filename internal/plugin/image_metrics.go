@@ -11,6 +11,8 @@ type imageReport struct {
 	Images                  int              `json:"images"`
 	Candidates              int              `json:"candidates"`
 	Replaced                int              `json:"replaced"`
+	HistoryReplaced         int              `json:"history_replaced,omitempty"`
+	HistorySavedBytes       int64            `json:"history_saved_bytes,omitempty"`
 	CacheHits               int              `json:"cache_hits"`
 	CacheMisses             int              `json:"cache_misses"`
 	Skipped                 int              `json:"skipped"`

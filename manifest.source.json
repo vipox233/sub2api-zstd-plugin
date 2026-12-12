@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "cn.vipox.openai-upstream-zstd",
   "name": "OpenAI 上游图片优化与 Zstd 压缩",
-  "version": "1.6.0",
-  "description": "在官方 Codex OAuth HTTP 出站请求中优化内联 JPEG 和 PNG，再使用 Zstd 压缩请求体。",
+  "version": "1.7.0",
+  "description": "优化 Codex OAuth HTTP 请求中的 JPEG、静态 PNG 和 WebP，支持历史图分档、Zstd 压缩和首段正文计时。",
   "author": "vipox (personal build)",
   "requires": {
     "sub2api": ">=0.2.19 <0.3.0",

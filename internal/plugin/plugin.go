@@ -67,7 +67,7 @@ func newState(c Config, socketWrite *atomic.Int64) *runtimeState {
 		MaxTransports: 16, MaxIdleConnsPerHost: 8,
 		DialTimeout: 10 * time.Second, TLSHandshakeTimeout: 15 * time.Second,
 		ResponseHeaderTimeout: time.Duration(c.ResponseHeaderTimeoutSeconds) * time.Second,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       3 * time.Minute,
 		Configure:             func(raw string, t *http.Transport) { configureTransport(t, raw, socketWrite) },
 	})}}
 }
@@ -88,6 +88,11 @@ func (p *Plugin) ValidateConfig(_ context.Context, raw []byte) ([]byte, error) {
 	c, err := DecodeConfig(raw)
 	if err != nil {
 		return nil, err
+	}
+	// The previous release uses a strict decoder. Restoring the old size
+	// profiles and switching history off must allow a package downgrade.
+	if c.ImageHistoryMode == "off" {
+		c.ImageHistoryMode = ""
 	}
 	return json.Marshal(c)
 }
@@ -484,7 +489,13 @@ func (p *Plugin) RoundTrip(req *http.Request, meta *sdk.RequestMeta) (response *
 		resp.Body = http.NoBody
 	}
 	streamDone := finished.hold()
-	resp.Body = observeResponse(r.Context(), resp.Body, &record, start, func() { release(); streamDone() })
+	body := observeResponse(r.Context(), resp.Body, &record, start, func() { release(); streamDone() })
+	if target && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); typ == "text/event-stream" {
+			body.observer = &textObserver{}
+		}
+	}
+	resp.Body = body
 	return resp, nil
 }
 

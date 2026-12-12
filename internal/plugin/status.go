@@ -38,6 +38,7 @@ type requestRecord struct {
 	PrepareMilliseconds   float64         `json:"prepare_ms,omitempty"`
 	TotalMilliseconds     float64         `json:"total_ms"`
 	FirstBodyMilliseconds float64         `json:"first_body_ms,omitempty"`
+	FirstTextMilliseconds float64         `json:"first_text_ms,omitempty"`
 	StreamMilliseconds    float64         `json:"stream_ms"`
 	Transfers             []attemptReport `json:"transfers,omitempty"`
 	fullUpload            bool

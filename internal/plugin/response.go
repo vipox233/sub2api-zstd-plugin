@@ -111,6 +111,8 @@ type observedResponse struct {
 	start        time.Time
 	bytes        atomic.Int64
 	firstNanos   atomic.Int64
+	textNanos    atomic.Int64
+	observer     *textObserver
 	requestStart time.Time
 	once         sync.Once
 	done         func()
@@ -123,6 +125,7 @@ func (b *observedResponse) finish(outcome string, err error) {
 	b.once.Do(func() {
 		b.record.ResponseBytes = b.bytes.Load()
 		b.record.FirstBodyMilliseconds = durationMilliseconds(time.Duration(b.firstNanos.Load()))
+		b.record.FirstTextMilliseconds = durationMilliseconds(time.Duration(b.textNanos.Load()))
 		b.record.StreamMilliseconds = durationMilliseconds(time.Since(b.start))
 		b.record.Outcome = outcome
 		if err != nil {
@@ -144,6 +147,10 @@ func (b *observedResponse) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 && b.firstNanos.Load() == 0 {
 		b.firstNanos.CompareAndSwap(0, max(1, time.Since(b.requestStart).Nanoseconds()))
+	}
+	if n > 0 && b.observer != nil && b.observer.feed(p[:n]) {
+		b.textNanos.Store(max(1, time.Since(b.requestStart).Nanoseconds()))
+		b.observer = nil
 	}
 	b.bytes.Add(int64(n))
 	if err == io.EOF {

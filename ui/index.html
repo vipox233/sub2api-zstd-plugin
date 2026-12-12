@@ -14,24 +14,55 @@
     <header class="page-header">
       <div>
         <h1>OpenAI 上游请求压缩</h1>
-        <p class="subtitle">优化内联截图和请求体，减少上传到 Codex 上游的数据量。</p>
+        <p class="subtitle">跟踪从插件收到请求到首段正文的时间，按上传量调整图片质量。</p>
       </div>
-      <span class="codec">JPEG / Zstd</span>
+      <span class="codec">OAuth HTTP</span>
     </header>
 
     <div id="notice" class="notice" role="status" aria-live="polite">正在读取已保存配置…</div>
 
+    <section class="panel speed-panel" aria-labelledby="speed-title">
+      <div class="section-header">
+        <div><h2 id="speed-title">响应速度</h2><p id="stats-time" class="muted">尚未读取</p></div>
+        <button id="refresh" type="button" class="button secondary compact">刷新统计</button>
+      </div>
+      <div class="speed-grid">
+        <div class="metric focus"><span>首段正文 · 中位数</span><strong id="latency-text">—</strong><small id="text-count">等待文本样本</small></div>
+        <div class="metric"><span>上传 · 中位数</span><strong id="latency-upload">—</strong><small id="upload-rate">等待上传样本</small></div>
+        <div class="metric"><span>等首字节 · 中位数</span><strong id="latency-wait">—</strong><small>从本地写完起算</small></div>
+        <div class="metric"><span>上传体积 · 中位数</span><strong id="latency-size">—</strong><small>单次完整读体</small></div>
+      </div>
+      <div class="diagnosis" id="diagnosis">等待新请求</div>
+      <p class="hint" id="latency-note"></p>
+      <p class="hint">正文按首个非空输出文本片段计时，含插件准备、连接和上传。工具调用、推理事件和心跳均跳过。</p>
+    </section>
+
+    <section class="panel" aria-labelledby="recent-title">
+      <div class="section-header"><h2 id="recent-title">最近传输</h2><span id="recent-count" class="muted"></span></div>
+      <p class="section-description">点开结果查看每次尝试。上传与等待取最后一次尝试，等首字节从本地写完开始。</p>
+      <p id="recent-empty" class="hint">暂无记录</p>
+      <div id="recent-table" class="table-scroll" tabindex="0" role="region" aria-label="最近传输明细" hidden>
+        <table class="recent-table">
+          <thead><tr>
+            <th scope="col">完成时间</th><th scope="col">结果</th><th scope="col">原始 → 累计读体</th>
+            <th scope="col">准备</th><th scope="col">上传</th><th scope="col">等首字节</th><th scope="col">首段正文</th>
+          </tr></thead>
+          <tbody id="recent-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel stats-panel" aria-labelledby="stats-title">
-      <div class="section-header"><h2 id="stats-title">传输概览</h2><button id="refresh" type="button" class="button secondary compact">刷新统计</button></div>
+      <h2 id="stats-title">传输概览 <span class="muted">自进程启动累计</span></h2>
       <div class="stats-grid">
-        <div class="stat"><span>完整 2xx / 已结束</span><strong id="stat-success">—</strong></div>
-        <div class="stat"><span>网络重试成功 / 已重试</span><strong id="stat-recovery">—</strong></div>
+        <div class="stat"><span>完整 2xx / 全部</span><strong id="stat-success">—</strong></div>
+        <div class="stat"><span>恢复成功 / 重试</span><strong id="stat-recovery">—</strong></div>
         <div class="stat"><span>传输故障</span><strong id="stat-failures">—</strong></div>
         <div class="stat"><span>请求体净节省</span><strong id="stat-net">—</strong></div>
       </div>
       <p id="body-summary" class="hint"></p>
       <p id="outcome-summary" class="hint"></p>
-      <p id="stats-time" class="muted">尚未读取</p>
+
       <details><summary>查看 Zstd 与图片明细</summary>
         <h3>Zstd</h3>
         <div class="stats-grid">
@@ -54,29 +85,25 @@
       <p id="test-message" class="hint"></p>
     </section>
 
-    <section class="panel" aria-labelledby="recent-title">
-      <h2 id="recent-title">最近传输</h2>
-      <p class="section-description">保留最近 30 笔已结束请求，展开一行可查看每次尝试及故障原因。</p>
-      <p id="recent-empty" class="hint">暂无记录</p>
-      <div id="recent-table" class="table-scroll" tabindex="0" role="region" aria-label="最近传输明细" hidden>
-        <table class="recent-table">
-          <thead><tr>
-            <th scope="col">完成时间</th><th scope="col">结果</th><th scope="col">原始 → 累计读体</th>
-            <th scope="col">准备 / 上传 / 等首字节</th>
-          </tr></thead>
-          <tbody id="recent-rows"></tbody>
-        </table>
-      </div>
-    </section>
-
     <form id="config-form" novalidate>
       <fieldset id="config-fields" disabled>
         <legend class="sr-only">压缩设置</legend>
+        <section class="panel presets" aria-labelledby="presets-title">
+          <h2 id="presets-title">快速设置</h2>
+          <p class="section-description">点选后可调整，保存才生效。预设开启图片优化与 Zstd，沿用现有代理、并发和请求体上限。</p>
+          <div class="preset-grid">
+            <button type="button" class="preset" id="preset-clear"><strong>小字优先</strong><span>普通 1080p · 工具 1440p</span><small>Q78 · 所有轮次保持一致</small></button>
+            <button type="button" class="preset" id="preset-fast"><strong>低带宽</strong><span>新图 720p · Q68</span><small>历史 540p · 最高 Q60</small></button>
+            <button type="button" class="preset" id="preset-tiny"><strong>极省流量</strong><span>新图 720p · Q60</span><small>历史 360p · 最高 Q48</small></button>
+          </div>
+          <p class="hint" id="preset-state"></p>
+        </section>
+
         <section class="panel primary-panel" aria-labelledby="compression-title">
           <div class="toggle-row">
             <div>
               <h2 id="compression-title">启用请求压缩</h2>
-              <p class="hint">启用 zstd 压缩出站请求体。图片优化另有开关。</p>
+              <p class="hint">Zstd 无损压缩 JSON，图片可单独调整。</p>
             </div>
             <label class="switch" for="compression_enabled">
               <input id="compression_enabled" type="checkbox" checked>
@@ -88,12 +115,83 @@
             <span class="scope-label">生效范围</span>
             <span>OpenAI OAuth → <code>chatgpt.com/backend-api/codex/responses</code></span>
           </div>
-          <p class="hint scope-note">只处理上述官方 HTTPS 端点（含末尾斜杠）。其他 HTTP 路径原样转发；不支持 API Key 账号和 WebSocket 帧。原尺寸换图保留像素尺寸和 detail。</p>
+          <p class="hint scope-note">只处理上述官方 HTTPS 端点（含末尾斜杠）。其他 HTTP 路径原样转发；不支持 API Key 账号和 WebSocket 帧。原尺寸选项保留像素尺寸和 detail。</p>
+        </section>
+
+        <section class="panel" aria-labelledby="image-title">
+          <label class="checkbox-row" for="image_enabled">
+            <input id="image_enabled" type="checkbox">
+            <span><strong id="image-title">启用图片优化</strong><small>将符合条件的 JPEG、静态 PNG 和静态 WebP 重编码为 JPEG，再压缩请求体。</small></span>
+          </label>
+          <div class="field-grid">
+            <label class="field" for="image_max_body_mib">
+              <span>最大换图请求体 <span class="unit">MiB</span></span>
+              <input id="image_max_body_mib" type="number" value="0" min="0" step="any" inputmode="decimal" required>
+              <small>按整个出站请求体计算。填 0 表示不限。超过此值的请求跳过换图。</small>
+            </label>
+            <label class="field" for="image_resize_mode">
+              <span>普通图尺寸</span>
+              <select id="image_resize_mode">
+                <option value="fit720">720p · 1280 × 720</option>
+                <option value="fit1080" selected>1080p · 1920 × 1080</option>
+                <option value="fit1440">1440p · 2560 × 1440</option>
+                <option value="original">原尺寸重编码</option>
+              </select>
+              <small>等比缩小。宽高比达到 3:1 的长图只限制短边。</small>
+            </label>
+            <label class="field" for="image_tool_resize_mode">
+              <span>工具图尺寸</span>
+              <select id="image_tool_resize_mode">
+                <option value="follow">跟随普通图片</option>
+                <option value="fit720">720p · 1280 × 720</option>
+                <option value="fit1080">1080p · 1920 × 1080</option>
+                <option value="fit1440" selected>1440p · 2560 × 1440</option>
+                <option value="original">原尺寸重编码</option>
+              </select>
+              <small>适用于结构化工具结果和电脑截图。请求指定 original 时保留尺寸。</small>
+            </label>
+            <label class="field" for="image_history_mode">
+              <span>历史图片</span>
+              <select id="image_history_mode">
+                <option value="off">与新图一致</option>
+                <option value="fit540">节流 · 960 × 540 · 最高 Q60</option>
+                <option value="fit360">极省 · 640 × 360 · 最高 Q48</option>
+              </select>
+              <small>最新带图条目保留普通图或工具图设置。更早的图可能丢失小字、坐标精度，并影响上游前缀缓存。原尺寸选项优先。</small>
+            </label>
+            <label class="field" for="image_jpeg_quality">
+              <span>JPEG 画质</span>
+              <input id="image_jpeg_quality" type="number" value="78" min="1" max="100" step="1" required>
+              <small>默认 78。精简历史图时，旧图另有画质上限。</small>
+            </label>
+            <label class="field" for="image_min_savings_kib">
+              <span>至少节省 <span class="unit">KiB</span></span>
+              <input id="image_min_savings_kib" type="number" value="8" min="0" max="32768" step="any" required>
+              <small>按图片文件字节计算。填 0 时，候选更小就采用。</small>
+            </label>
+            <label class="field" for="image_png_background">
+              <span>透明图底色</span>
+              <select id="image_png_background">
+                <option value="white">白色</option>
+                <option value="black">黑色</option>
+              </select>
+            </label>
+            <label class="field" for="image_workers">
+              <span>图片编码并发</span>
+              <input id="image_workers" type="number" value="0" min="0" max="32" step="1" inputmode="numeric" required>
+              <small>0 自动，按可用 CPU 最多开 4 个编码任务。</small>
+            </label>
+            <label class="field" for="image_timeout_seconds">
+              <span>图片处理预算 <span class="unit">秒</span></span>
+              <input id="image_timeout_seconds" type="number" value="30" min="1" max="600" step="1" inputmode="numeric" required>
+              <small>预算耗尽后，未完成的图片沿用原图。</small>
+            </label>
+          </div>
         </section>
 
         <section class="panel" aria-labelledby="resource-title">
           <h2 id="resource-title">资源与兼容性</h2>
-          <p class="section-description">优先节省出站带宽：默认 512 MiB，填 0 不设插件大小上限。</p>
+          <p class="section-description">压缩体积上限默认 512 MiB，填 0 表示不限。</p>
           <div class="field-grid">
             <label class="field" for="min_body_bytes">
               <span>最小请求体 <span class="unit">字节</span></span>
@@ -148,71 +246,11 @@
           </div>
         </section>
 
-        <section class="panel" aria-labelledby="image-title">
-          <label class="checkbox-row" for="image_enabled">
-            <input id="image_enabled" type="checkbox">
-            <span><strong id="image-title">启用图片优化</strong><small>将符合条件的 JPEG 和静态 PNG 重编码为 JPEG，再压缩请求体。</small></span>
-          </label>
-          <div class="field-grid">
-            <label class="field" for="image_max_body_mib">
-              <span>最大换图请求体 <span class="unit">MiB</span></span>
-              <input id="image_max_body_mib" type="number" value="0" min="0" step="any" inputmode="decimal" required>
-              <small>按整个出站请求体计算。填 0 表示不限。超过此值的请求跳过换图。</small>
-            </label>
-            <label class="field" for="image_resize_mode">
-              <span>尺寸档位</span>
-              <select id="image_resize_mode">
-                <option value="fit1080">1080p · 1920 × 1080</option>
-                <option value="fit1440">1440p · 2560 × 1440</option>
-                <option value="original">原尺寸重编码</option>
-              </select>
-              <small>等比缩小。宽高比达到 3:1 的长图只限制短边。</small>
-            </label>
-            <label class="field" for="image_tool_resize_mode">
-              <span>工具图尺寸</span>
-              <select id="image_tool_resize_mode">
-                <option value="follow">跟随普通图片</option>
-                <option value="fit1080">1080p · 1920 × 1080</option>
-                <option value="fit1440" selected>1440p · 2560 × 1440</option>
-                <option value="original">原尺寸重编码</option>
-              </select>
-              <small>适用于结构化工具结果和电脑截图。请求指定 original 时保留尺寸。</small>
-            </label>
-            <label class="field" for="image_jpeg_quality">
-              <span>JPEG 画质</span>
-              <input id="image_jpeg_quality" type="number" value="78" min="1" max="100" step="1" required>
-              <small>默认 78，所有尺寸档共用此画质。</small>
-            </label>
-            <label class="field" for="image_min_savings_kib">
-              <span>至少节省 <span class="unit">KiB</span></span>
-              <input id="image_min_savings_kib" type="number" value="8" min="0" max="32768" step="any" required>
-              <small>按图片文件字节计算。填 0 时，候选更小就采用。</small>
-            </label>
-            <label class="field" for="image_png_background">
-              <span>透明 PNG 底色</span>
-              <select id="image_png_background">
-                <option value="white">白色</option>
-                <option value="black">黑色</option>
-              </select>
-            </label>
-            <label class="field" for="image_workers">
-              <span>图片编码并发</span>
-              <input id="image_workers" type="number" value="0" min="0" max="32" step="1" inputmode="numeric" required>
-              <small>0 自动，按可用 CPU 最多开 4 个编码任务。</small>
-            </label>
-            <label class="field" for="image_timeout_seconds">
-              <span>图片处理预算 <span class="unit">秒</span></span>
-              <input id="image_timeout_seconds" type="number" value="30" min="1" max="600" step="1" inputmode="numeric" required>
-              <small>预算耗尽后，未完成的图片沿用原图。</small>
-            </label>
-          </div>
-        </section>
-
       </fieldset>
         <div class="actions">
           <div class="action-buttons">
             <button id="reload" type="button" class="button secondary">读取配置</button>
-            <button id="save" type="submit" class="button primary" disabled>保存</button>
+            <button id="save" type="button" class="button primary" disabled>保存</button>
             <button id="test" type="button" class="button secondary" disabled>本地自检</button>
           </div>
           <p id="save-state" class="save-state">配置已同步</p>

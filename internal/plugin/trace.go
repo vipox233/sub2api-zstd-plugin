@@ -26,6 +26,7 @@ type attemptReport struct {
 	Reused       bool    `json:"reused"`
 	DNS          float64 `json:"dns_ms,omitempty"`
 	TCP          float64 `json:"tcp_ms,omitempty"`
+	TLSResumed   bool    `json:"tls_resumed,omitempty"`
 	TLS          float64 `json:"tls_ms,omitempty"`
 	ProxyConnect float64 `json:"proxy_connect_ms,omitempty"`
 	Acquire      float64 `json:"acquire_ms,omitempty"`
@@ -114,7 +115,7 @@ func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *htt
 			a.mu.Unlock()
 		},
 		TLSHandshakeStart: func() { a.mu.Lock(); a.tlsStart = time.Now(); a.mu.Unlock() },
-		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
 			a.mu.Lock()
 			if !a.tlsStart.IsZero() {
 				a.view.TLS += durationMilliseconds(time.Since(a.tlsStart))
@@ -122,6 +123,7 @@ func (a *transferAttempt) trace(cancel context.CancelCauseFunc, watch bool) *htt
 			if a.proxy && !a.connectOK && err == nil {
 				a.proxyReady = time.Now()
 			}
+			a.view.TLSResumed = err == nil && cs.DidResume
 			a.hasTLS = a.hasTLS || err == nil
 			a.mu.Unlock()
 		},

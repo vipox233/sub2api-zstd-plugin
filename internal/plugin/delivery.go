@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,14 @@ func (c *meteredConn) Write(p []byte) (int, error) {
 	return n, err
 }
 func configureTransport(t *http.Transport, proxyURL string, socketWrite *atomic.Int64) {
+	// Allocate per Transport. Direct connections and different account proxy
+	// routes must not share TLS session tickets.
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{}
+	}
+	if t.TLSClientConfig.ClientSessionCache == nil {
+		t.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	}
 	dial := t.DialContext
 	t.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, err := dial(ctx, network, address)

@@ -1,5 +1,26 @@
 # Release validation
 
+<a id="repeated-upload"></a>
+
+## 1.7.0 repeated uploads at 5 Mbps
+
+Go 1.27.3 on Linux amd64, GOMAXPROCS=2. One timed transfer per cell, synthetic images at 1920 × 1080, alternating user and tool output items, Zstd level 5, image cache warmed. The receiver counts HTTP body bytes and paces consumption to 625,000 B/s over loopback TLS. It replies immediately with a text delta. Timing starts at plugin entry and ends when the full event arrives. The test excludes the external proxy, model inference, host IPC and client rendering.
+
+| Fixture | Input JSON | 1.6.0 Q78 | 1.7.0 history only | Low bandwidth | Minimum traffic |
+|---|---:|---:|---:|---:|---:|
+| 6 PNG screens | 26,750,270 B | 1,647,359 B | 562,182 B | 339,048 B | 195,436 B |
+| Time to local text | | 2,791 ms | 1,027 ms | 666 ms | 430 ms |
+| 11 textured JPEGs | 24,981,987 B | 11,048,607 B | 2,190,866 B | 1,452,180 B | 504,656 B |
+| Time to local text | | 17,981 ms | 3,629 ms | 2,458 ms | 937 ms |
+
+History only keeps the regular 1080p and tool 1440p profiles, reducing older images to 540p. The two presets use 720p for the latest group with Q68 and Q60 respectively, and older images at 540p Q60 and 360p Q48. Minimum traffic cold preparation alone took 779 ms (PNG) and 1,084 ms (JPEG), compared with 112 and 125 ms on a warm cache. New images, large text histories and cache eviction change these results. Lower resolution costs fine detail. A change to an older image can also affect model prefix caching.
+
+```bash
+GOMAXPROCS=2 go test ./internal/plugin -run '^$' -bench '^BenchmarkRepeatedUpload5Mbps$' -benchtime=1x -count=1 -timeout=180s
+```
+
+For 1.6.0, copy `internal/plugin/repeated_upload_bench_test.go` into a clean checkout of `0681d2b` and select `-bench '^BenchmarkRepeatedUpload5Mbps$/./^base$'`.
+
 ## 1.6.0 transport candidate
 
 Go 1.27.3 on Linux, baseline `fa10bbc`. Loopback HTTP/1.1 over TLS, a CONNECT proxy, and an HTTP/2 peer injecting real RST_STREAM frames. Each fault case ran 20 times under the race detector. Handlers count requests after receiving the intended body.

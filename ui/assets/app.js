@@ -16,6 +16,7 @@
     image_max_body_bytes: 0,
     image_resize_mode: 'fit1080',
     image_tool_resize_mode: 'fit1440',
+    image_history_mode: 'off',
     image_jpeg_quality: 78,
     image_min_savings_bytes: 8 * 1024,
     image_workers: 0,
@@ -29,6 +30,9 @@
   var stopResize = null;
   var elements = {};
   var ids = [
+    'image_history_mode', 'preset-fast', 'preset-clear', 'preset-tiny', 'preset-state',
+    'latency-text', 'latency-upload', 'latency-wait', 'latency-size', 'latency-note',
+    'upload-rate', 'text-count', 'diagnosis', 'recent-count',
     'notice', 'config-form', 'config-fields', 'compression_enabled',
     'min_body_bytes', 'max_body_mib', 'max_in_flight', 'zstd_level', 'zstd_window_mib', 'fallback_on_415',
     'response_header_timeout_seconds', 'proxy_mode', 'proxy-help',
@@ -80,6 +84,7 @@
       image_max_body_bytes: Number(elements.image_max_body_mib.value) * MiB,
       image_resize_mode: elements.image_resize_mode.value,
       image_tool_resize_mode: elements.image_tool_resize_mode.value,
+      image_history_mode: elements.image_history_mode.value,
       image_jpeg_quality: Number(elements.image_jpeg_quality.value),
       image_min_savings_bytes: Number(elements.image_min_savings_kib.value) * 1024,
       image_workers: Number(elements.image_workers.value),
@@ -92,8 +97,39 @@
     return savedConfig !== null && JSON.stringify(formConfig()) !== JSON.stringify(savedConfig);
   }
 
+  var presets = {
+    clear: ['fit1080', 'fit1440', 'off', 78, '小字优先'],
+    fast: ['fit720', 'fit720', 'fit540', 68, '低带宽'],
+    tiny: ['fit720', 'fit720', 'fit360', 60, '极省流量']
+  };
+
+  Object.keys(presets).forEach(function (key) {
+    var setting = presets[key];
+    elements['preset-' + key].addEventListener('click', function () {
+      if (busy || !savedConfig) return;
+      elements.compression_enabled.checked = true;
+      elements.image_enabled.checked = true;
+      elements.image_resize_mode.value = setting[0];
+      elements.image_tool_resize_mode.value = setting[1];
+      elements.image_history_mode.value = setting[2];
+      elements.image_jpeg_quality.value = setting[3];
+      updateSaveState();
+    });
+  });
+
   function updateSaveState() {
-    var dirty = isDirty();
+    var dirty = isDirty(), name = '自定义';
+    var config = formConfig();
+    Object.keys(presets).forEach(function (key) {
+      var setting = presets[key];
+      var active = config.image_enabled && config.compression_enabled &&
+        config.image_resize_mode === setting[0] && config.image_tool_resize_mode === setting[1] &&
+        config.image_history_mode === setting[2] && config.image_jpeg_quality === setting[3];
+      elements['preset-' + key].setAttribute('aria-pressed', String(active));
+      if (active) name = setting[4];
+    });
+    elements['preset-state'].textContent = (dirty ? '待保存 · ' : '已保存 · ') + name +
+      (config.image_enabled && config.image_history_mode !== 'off' ? ' · 历史图会降低清晰度，小字识别和坐标操作建议选小字优先。' : '');
     elements['save-state'].textContent = dirty ? '有未保存修改；自检前会先保存' : '配置已同步';
     elements['save-state'].className = 'save-state' + (dirty ? ' dirty' : '');
     elements['proxy-help'].textContent = elements.proxy_mode.value === 'direct'
@@ -122,6 +158,7 @@
     elements.image_max_body_mib.value = normalized.image_max_body_bytes / MiB;
     elements.image_resize_mode.value = normalized.image_resize_mode;
     elements.image_tool_resize_mode.value = normalized.image_tool_resize_mode;
+    elements.image_history_mode.value = normalized.image_history_mode;
     elements.image_jpeg_quality.value = normalized.image_jpeg_quality;
     elements.image_min_savings_kib.value = normalized.image_min_savings_bytes / 1024;
     elements.image_workers.value = normalized.image_workers;
@@ -199,6 +236,7 @@
   var skipLabels = {
     request_limit: '请求体超限', part_limit: '图片项超限', format_or_limit: '格式或单图大小超限',
     external_url: '外链图片', no_gain: '节省不足', invalid_data_url: 'Data URL 无效',
+    invalid_webp: 'WebP 无效', animated_webp: '动画 WebP',
     invalid_jpeg: 'JPEG 无效', invalid_png: 'PNG 无效', animated_png: '动画 PNG',
     timeout: '图片处理超时', scan_timeout: '扫描超时', invalid_json: 'JSON 扫描失败',
     read_error: '图片暂时读取失败', encode_error: '编码失败'
@@ -219,10 +257,75 @@
     return value === null ? '—' : value.toFixed(1) + ' ms';
   }
 
+  function timeLabel(value) {
+    if (value === null) return '—';
+    return value >= 1000 ? (value / 1000).toFixed(2) + ' s' : millisecondsLabel(value);
+  }
+
+  function median(values) {
+    if (!values.length) return null;
+    values.sort(function (a, b) { return a - b; });
+    var mid = Math.floor(values.length / 2);
+    return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+  }
+
+  // Retries can contribute bytes from several uploads, but upload_ms only
+  // measures the last write. Compute the rate from single, complete uploads.
+  function renderSpeed(rows) {
+    var texts = [], sizes = [], uploads = [], waits = [], prep = [], acquire = [];
+    var largeBytes = 0, largeTime = 0, subsecond = 0, canceled = 0, slowest = null;
+    rows.forEach(function (r) {
+      if (r.outcome === 'canceled') canceled++;
+      if (!(r.upstream_status >= 200 && r.upstream_status < 300)) return;
+      var text = numberAt(r, ['first_text_ms']);
+      if (text > 0) {
+        texts.push(text);
+        if (text < 1000) subsecond++;
+      }
+      if (!Array.isArray(r.transfers) || r.transfers.length !== 1) return;
+      var t = r.transfers[0] || {};
+      var bytes = numberAt(t, ['body_read_bytes']), upload = numberAt(t, ['upload_ms']);
+      var wait = numberAt(t, ['wait_ms']);
+      if (t.body_reopens || t.connections !== 1 || !(bytes > 0 && upload > 0) ||
+          bytes !== r.planned_body_bytes || t.evidence !== 'response_headers' || wait === null) return;
+      sizes.push(bytes);
+      uploads.push(upload);
+      waits.push(wait);
+      prep.push((numberAt(r, ['prepare_ms']) || 0) + (numberAt(r, ['queue_ms']) || 0));
+      acquire.push(numberAt(t, ['acquire_ms']) || 0);
+      if (bytes >= 64 * 1024) {
+        largeBytes += bytes;
+        largeTime += upload;
+      }
+    });
+    elements['recent-count'].textContent = rows.length + ' 笔已结束 · ' + canceled + ' 笔取消';
+    elements['latency-text'].textContent = timeLabel(median(texts));
+    elements['text-count'].textContent = texts.length ? '1 秒内 ' + subsecond + ' / ' + texts.length + ' 笔' : '暂无文本片段';
+    elements['latency-upload'].textContent = timeLabel(median(uploads));
+    elements['latency-wait'].textContent = timeLabel(median(waits));
+    elements['latency-size'].textContent = bytesLabel(median(sizes));
+    elements['upload-rate'].textContent = largeTime ? '大包约 ' + (largeBytes * 8 / (largeTime * 1000)).toFixed(2) + ' Mbps' : '暂无 ≥64 KiB 样本';
+    elements['latency-note'].textContent = '最近 ' + rows.length + ' 笔中，' + texts.length + ' 笔 2xx 有正文，' +
+      sizes.length + ' 笔 2xx 单次完整上传。大包速率按插件读体量和本地写入时间估算。';
+    var message = '等待完整的上传与响应时间记录';
+    if (sizes.length) {
+      var stages = [
+        ['准备与排队', median(prep), '展开记录查看排队、图片编码和 Zstd 用时。'],
+        ['连接', median(acquire), '查看代理握手、TLS 耗时和连接复用情况。'],
+        ['上传', median(uploads), '多轮带图时可试用低带宽预设。缓存命中仍会发送图片。'],
+        ['等首字节', median(waits), '上传结束后仍在等待网络或上游处理。']
+      ];
+      slowest = stages.sort(function (a, b) { return b[1] - a[1]; })[0];
+      message = '首字节前，' + slowest[0] + '中位数最长（' + timeLabel(slowest[1]) + '）。' + slowest[2];
+    }
+    elements.diagnosis.textContent = message;
+  }
+
   function renderRecent(records) {
     var rows = Array.isArray(records) ? records.filter(function (record) {
       return record && typeof record === 'object';
     }).slice(0, 30) : [];
+    renderSpeed(rows);
     elements['recent-rows'].replaceChildren();
     elements['recent-table'].hidden = rows.length === 0;
     elements['recent-empty'].hidden = rows.length !== 0;
@@ -237,6 +340,7 @@
       var at = new Date(record.at);
       cell(Number.isNaN(at.getTime()) ? '—' : at.toLocaleTimeString('zh-CN', { hour12: false }));
       var result = cell('');
+      result.className = 'outcome-' + (record.outcome === 'complete' && record.upstream_status < 300 ? 'ok' : record.outcome === 'canceled' ? 'cancel' : 'warn');
       var details = document.createElement('details');
       var summary = document.createElement('summary');
       var outcomes = { complete: '完成', failed: '故障', canceled: '已取消', closed_early: '提前关闭' };
@@ -259,6 +363,13 @@
       var skips = skipsLabel(record.skips);
       if (record.image_counts_known || skips) detail('替换 ' + (record.replaced || 0) + ' 张 · 缓存命中 ' +
         (record.cache_hits || 0) + ' 张' + (skips ? ' · ' + skips : ''));
+      if (record.history_replaced) detail('精简历史图 ' + record.history_replaced + ' 张 · 比原始图片 URL 少 ' +
+        bytesLabel(numberAt(record, ['history_saved_bytes'])) + '（Zstd 前）');
+      if (record.image_counts_known && record.original_bytes >= record.input_image_bytes) {
+        detail('已识别图片 URL ' + bytesLabel(record.input_image_bytes) + ' · 其余 JSON ' +
+          bytesLabel(record.original_bytes - record.input_image_bytes) + ' · 跳过的图片 URL ' +
+          bytesLabel(numberAt(record, ['skipped_image_bytes'])));
+      }
       detail('准备排队 ' + millisecondsLabel(numberAt(record, ['queue_ms'])) + ' · 换图 ' +
         millisecondsLabel(numberAt(record, ['image_milliseconds'])) + ' · Zstd ' +
         millisecondsLabel(numberAt(record, ['zstd_milliseconds'])));
@@ -268,6 +379,7 @@
         detail('第 ' + (i + 1) + ' 次 · ' + (t.status || t.error || '—') + ' · ' +
           (evidence[t.evidence] || '—') + (t.cause ? ' · ' + t.cause : '') + ' · 本地读体 ' + bytesLabel(numberAt(t, ['body_read_bytes'])) +
           ' · ' + (t.connections ? (t.reused ? '复用连接' : '新连接') : '未取得连接') +
+          (t.tls_resumed ? ' · TLS 会话已恢复' : '') +
           (t.body_reopens ? ' · 重开请求体 ' + t.body_reopens + ' 次' : ''));
         detail('DNS / TCP / 代理握手 / TLS / 获取连接 / 上传 / 等首字节  ' +
           ['dns_ms','tcp_ms','proxy_connect_ms','tls_ms','acquire_ms','upload_ms','wait_ms'].map(function(k) {
@@ -277,8 +389,10 @@
       if (record.protocol) detail(record.protocol + ' · 首批响应数据 ' + millisecondsLabel(numberAt(record, ['first_body_ms'])) + ' · 响应读取 ' + bytesLabel(numberAt(record, ['response_bytes'])) +
         ' · 响应流 ' + millisecondsLabel(numberAt(record, ['stream_ms'])));
       cell(bytesLabel(numberAt(record, ['original_bytes'])) + ' → ' + bytesLabel(numberAt(record, ['wire_bytes'])));
-      cell([millisecondsLabel(numberAt(record, ['prepare_ms'])), millisecondsLabel(numberAt(last, ['upload_ms'])),
-        millisecondsLabel(numberAt(last, ['wait_ms']))].join(' / '));
+      cell(timeLabel(numberAt(record, ['prepare_ms'])));
+      cell(timeLabel(numberAt(last, ['upload_ms'])));
+      cell(timeLabel(numberAt(last, ['wait_ms'])));
+      cell(timeLabel(numberAt(record, ['first_text_ms']))).className = 'text-time';
       elements['recent-rows'].appendChild(row);
     });
   }
@@ -434,6 +548,8 @@
   elements['config-form'].addEventListener('submit', function (event) { event.preventDefault(); saveConfig(); });
   elements['config-form'].addEventListener('input', updateSaveState);
   elements['config-form'].addEventListener('change', updateSaveState);
+  // The host sandbox allows scripts only. Native form submission is blocked.
+  elements.save.addEventListener('click', saveConfig);
   elements.reload.addEventListener('click', loadConfig);
   elements.test.addEventListener('click', testConfig);
   elements.refresh.addEventListener('click', refreshStatus);
